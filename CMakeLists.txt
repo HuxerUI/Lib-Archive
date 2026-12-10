@@ -10,6 +10,8 @@ endif ()
 
 project(archive VERSION 0.1.1 LANGUAGES NONE)
 
+include(cmake/ArchiveOptions.cmake)
+
 include("${CMAKE_CURRENT_SOURCE_DIR}/HuxerUIProject.cmake")
 if (HUXERUI_PROJECT_PLAN_ONLY)
     return()
@@ -83,12 +85,18 @@ target_include_directories(huxerui_archive PUBLIC
 )
 target_compile_features(huxerui_archive PUBLIC cxx_std_20)
 
+foreach(feature IN ITEMS ZIP TAR GZIP ZSTD 7Z RAR XZ BZIP2 CAB)
+    target_compile_definitions(huxerui_archive PRIVATE
+            HUXERUI_ARCHIVE_ENABLE_${feature}=$<BOOL:${HUXERUI_ARCHIVE_ENABLE_${feature}}>)
+endforeach ()
+
 enable_language(C)
 include(cmake/ArchiveDependencies.cmake)
 
 if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPILING)
     include(CTest)
-    if (BUILD_TESTING)
+    if (BUILD_TESTING AND HUXERUI_ARCHIVE_ENABLE_ZIP AND HUXERUI_ARCHIVE_ENABLE_TAR
+            AND HUXERUI_ARCHIVE_ENABLE_GZIP AND HUXERUI_ARCHIVE_ENABLE_ZSTD)
         add_executable(huxerui_archive_tests tests/archive_test.cpp)
         target_compile_features(huxerui_archive_tests PRIVATE cxx_std_20)
         target_compile_definitions(huxerui_archive_tests PRIVATE LIBARCHIVE_STATIC)
@@ -97,5 +105,27 @@ if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_CROSSCOMPIL
                 -DTEST_EXECUTABLE=$<TARGET_FILE:huxerui_archive_tests>
                 -DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/test-output
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run.cmake)
+    endif ()
+    if (BUILD_TESTING)
+        add_executable(huxerui_archive_format_tests tests/format_test.cpp)
+        target_compile_features(huxerui_archive_format_tests PRIVATE cxx_std_20)
+        target_link_libraries(huxerui_archive_format_tests PRIVATE HuxerUI::Archive HuxerUI::huxerui_static)
+        target_compile_definitions(huxerui_archive_format_tests PRIVATE
+                ARCHIVE_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+        foreach(feature IN ITEMS ZIP TAR GZIP ZSTD 7Z RAR XZ BZIP2 CAB)
+            target_compile_definitions(huxerui_archive_format_tests PRIVATE
+                    HUXERUI_ARCHIVE_ENABLE_${feature}=$<BOOL:${HUXERUI_ARCHIVE_ENABLE_${feature}}>)
+        endforeach ()
+        add_test(NAME huxerui_archive_formats COMMAND ${CMAKE_COMMAND}
+                -DTEST_EXECUTABLE=$<TARGET_FILE:huxerui_archive_format_tests>
+                -DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/test-output
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run.cmake)
+        find_package(HuxerUI CONFIG QUIET COMPONENTS static testing)
+        if (TARGET HuxerUI::testing)
+            add_executable(huxerui_archive_async_tests tests/async_test.cpp)
+            target_compile_features(huxerui_archive_async_tests PRIVATE cxx_std_20)
+            target_link_libraries(huxerui_archive_async_tests PRIVATE HuxerUI::Archive HuxerUI::testing)
+            add_test(NAME huxerui_archive_async COMMAND huxerui_archive_async_tests)
+        endif ()
     endif ()
 endif ()

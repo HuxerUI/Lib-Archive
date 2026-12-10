@@ -1,4 +1,5 @@
 #include "archive_file.h"
+#include "cab_writer.h"
 
 #include <algorithm>
 #include <limits>
@@ -14,21 +15,46 @@ using EntryHandle = std::unique_ptr<archive_entry, decltype(&archive_entry_free)
 ArchiveResult<void> ConfigureWriter(struct archive* handle, ArchiveFormat format) {
   int status;
   switch (format) {
+#if HUXERUI_ARCHIVE_ENABLE_ZIP
   case ArchiveFormat::Zip:
     status = archive_write_set_format_zip(handle);
     break;
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_7Z
+  case ArchiveFormat::SevenZip:
+    status = archive_write_set_format_7zip(handle);
+    if (status == ARCHIVE_OK)
+      status = archive_write_set_format_option(handle, "7zip", "compression", "lzma2");
+    break;
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_TAR
   case ArchiveFormat::Tar:
   case ArchiveFormat::TarGzip:
   case ArchiveFormat::TarZstd:
+  case ArchiveFormat::TarXz:
+  case ArchiveFormat::TarBzip2:
     status = archive_write_set_format_pax_restricted(handle);
     break;
+#endif
   default:
-    return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::InvalidArgument, "Invalid archive format"));
+    return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::UnsupportedFormat, "Archive writer unavailable"));
   }
+#if HUXERUI_ARCHIVE_ENABLE_GZIP
   if (status == ARCHIVE_OK && format == ArchiveFormat::TarGzip)
     status = archive_write_add_filter_gzip(handle);
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_ZSTD
   if (status == ARCHIVE_OK && format == ArchiveFormat::TarZstd)
     status = archive_write_add_filter_zstd(handle);
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_XZ
+  if (status == ARCHIVE_OK && format == ArchiveFormat::TarXz)
+    status = archive_write_add_filter_xz(handle);
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_BZIP2
+  if (status == ARCHIVE_OK && format == ArchiveFormat::TarBzip2)
+    status = archive_write_add_filter_bzip2(handle);
+#endif
   if (status != ARCHIVE_OK)
     return ArchiveResult<void>::Failure(
         ArchiveFailure(handle, ArchiveErrorCode::UnsupportedFormat, "Archive format unavailable"));
@@ -49,14 +75,18 @@ struct ArchiveWriter::Impl {
   enum class State { Writing, Failed, Finished };
 
   File destination;
+  ArchiveFormat format;
   std::optional<RandomAccessStream> output;
   std::uint64_t offset = 0;
   std::optional<IoError> error;
   std::map<std::string, EntryKind, std::less<>> entries;
   State state = State::Writing;
-  WriteHandle handle{archive_write_new(), archive_write_free};
+  WriteHandle handle{nullptr, archive_write_free};
+#if HUXERUI_ARCHIVE_ENABLE_CAB
+  std::unique_ptr<CabWriter> cab;
+#endif
 
-  explicit Impl(File file) : destination(std::move(file)) {}
+  Impl(File file, ArchiveFormat archive_format) : destination(std::move(file)), format(archive_format) {}
 
   ~Impl() {
     if (handle && state != State::Finished)
@@ -85,7 +115,8 @@ struct ArchiveWriter::Impl {
     return ArchiveFailure(handle.get(), ArchiveErrorCode::Io, "Could not write the archive");
   }
 
-  ArchiveResult<void> Begin(const std::string& path, EntryKind kind, std::uint64_t size) {
+  ArchiveResult<void> Begin(const std::string& path, EntryKind kind, std::uint64_t size,
+                            bool implicit_directory = false) {
     if (entries.contains(path))
       return ArchiveResult<void>::Failure(DuplicatePath());
     for (auto slash = path.find('/'); slash != std::string::npos; slash = path.find('/', slash + 1)) {
@@ -103,6 +134,20 @@ struct ArchiveWriter::Impl {
       return ArchiveResult<void>::Failure(
           Error(ArchiveErrorCode::LimitExceeded, "Entry exceeds the supported file size"));
     }
+    if (format == ArchiveFormat::Cab && kind == EntryKind::Directory && !implicit_directory)
+      return ArchiveResult<void>::Failure(
+          Error(ArchiveErrorCode::UnsupportedFormat, "CAB cannot store directory entries"));
+#if HUXERUI_ARCHIVE_ENABLE_CAB
+    if (cab) {
+      if (kind == EntryKind::File) {
+        auto added = cab->Begin(path, size);
+        if (!added.Succeeded())
+          return added;
+      }
+      entries.emplace(path, kind);
+      return ArchiveResult<void>::Success();
+    }
+#endif
 
     const Utf8Locale locale;
     EntryHandle entry(archive_entry_new(), archive_entry_free);
@@ -119,6 +164,14 @@ struct ArchiveWriter::Impl {
   }
 
   ArchiveResult<void> WriteBytes(std::span<const std::byte> bytes) {
+#if HUXERUI_ARCHIVE_ENABLE_CAB
+    if (cab) {
+      auto result = cab->WriteBytes(bytes);
+      if (!result.Succeeded())
+        state = State::Failed;
+      return result;
+    }
+#endif
     while (!bytes.empty()) {
       const auto data = bytes.first(std::min(bytes.size(), ChunkSize));
       const auto written = archive_write_data(handle.get(), data.data(), data.size());
@@ -130,6 +183,14 @@ struct ArchiveWriter::Impl {
   }
 
   ArchiveResult<void> End() {
+#if HUXERUI_ARCHIVE_ENABLE_CAB
+    if (cab) {
+      auto result = cab->End();
+      if (!result.Succeeded())
+        state = State::Failed;
+      return result;
+    }
+#endif
     if (archive_write_finish_entry(handle.get()) != ARCHIVE_OK)
       return ArchiveResult<void>::Failure(Failure());
     return ArchiveResult<void>::Success();
@@ -144,7 +205,10 @@ struct ArchiveWriter::Impl {
       auto children = source.ListChildren();
       if (!children.Succeeded())
         return ArchiveResult<void>::Failure(IoFailure(std::move(children).Error()));
-      auto added = Begin(path, EntryKind::Directory, 0);
+      if (format == ArchiveFormat::Cab && children.Value().empty())
+        return ArchiveResult<void>::Failure(
+            Error(ArchiveErrorCode::UnsupportedFormat, "CAB cannot store empty directories"));
+      auto added = Begin(path, EntryKind::Directory, 0, true);
       if (!added.Succeeded())
         return added;
       auto ended = End();
@@ -211,17 +275,32 @@ struct ArchiveWriter::Impl {
 };
 
 ArchiveResult<ArchiveWriter> ArchiveWriter::Create(const File& destination, ArchiveFormat format) {
+  if (!IsArchiveFormat(format))
+    return ArchiveResult<ArchiveWriter>::Failure(Error(ArchiveErrorCode::InvalidArgument, "Invalid archive format"));
+  if (!GetArchiveCapabilities(format).can_write)
+    return ArchiveResult<ArchiveWriter>::Failure(
+        Error(ArchiveErrorCode::UnsupportedFormat, "Archive writer unavailable"));
   const Utf8Locale locale;
-  auto impl = std::make_unique<Impl>(destination);
-  if (!impl->handle)
-    return ArchiveResult<ArchiveWriter>::Failure(Error(ArchiveErrorCode::Io, "Could not allocate an archive writer"));
-  auto configured = ConfigureWriter(impl->handle.get(), format);
-  if (!configured.Succeeded())
-    return ArchiveResult<ArchiveWriter>::Failure(std::move(configured).Error());
-  auto created = destination.OpenRandomAccess(FileAccessMode::WriteOnly, FileOpenMode::CreateNew);
+  auto impl = std::make_unique<Impl>(destination, format);
+  if (format != ArchiveFormat::Cab) {
+    impl->handle.reset(archive_write_new());
+    if (!impl->handle)
+      return ArchiveResult<ArchiveWriter>::Failure(Error(ArchiveErrorCode::Io, "Could not allocate an archive writer"));
+    auto configured = ConfigureWriter(impl->handle.get(), format);
+    if (!configured.Succeeded())
+      return ArchiveResult<ArchiveWriter>::Failure(std::move(configured).Error());
+  }
+  auto created = destination.OpenRandomAccess(
+      format == ArchiveFormat::Cab ? FileAccessMode::ReadWrite : FileAccessMode::WriteOnly, FileOpenMode::CreateNew);
   if (!created.Succeeded())
     return ArchiveResult<ArchiveWriter>::Failure(IoFailure(std::move(created).Error()));
   impl->output.emplace(std::move(created).Value());
+#if HUXERUI_ARCHIVE_ENABLE_CAB
+  if (format == ArchiveFormat::Cab) {
+    impl->cab = std::make_unique<CabWriter>(*impl->output);
+    return ArchiveResult<ArchiveWriter>::Success(ArchiveWriter(std::move(impl)));
+  }
+#endif
   if (archive_write_open(impl->handle.get(), impl.get(), nullptr, Impl::Write, nullptr) != ARCHIVE_OK) {
     auto error = impl->Failure();
     impl.reset();
@@ -309,8 +388,18 @@ ArchiveResult<void> ArchiveWriter::Finish() {
   }
   if (impl_->state == Impl::State::Finished)
     return ArchiveResult<void>::Success();
-  if (archive_write_close(impl_->handle.get()) != ARCHIVE_OK)
+#if HUXERUI_ARCHIVE_ENABLE_CAB
+  if (impl_->cab) {
+    auto finished = impl_->cab->Finish();
+    if (!finished.Succeeded()) {
+      impl_->state = Impl::State::Failed;
+      return finished;
+    }
+  } else
+#endif
+      if (archive_write_close(impl_->handle.get()) != ARCHIVE_OK) {
     return ArchiveResult<void>::Failure(impl_->Failure());
+  }
   auto closed = impl_->output->Close();
   if (!closed.Succeeded()) {
     impl_->state = Impl::State::Failed;

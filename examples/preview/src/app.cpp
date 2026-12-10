@@ -22,6 +22,20 @@ struct PreviewState {
   std::vector<ArchiveEntry> entries;
 };
 
+FilePickerFilter ArchiveFilter() {
+  FilePickerFilter filter{.name = "Archives"};
+  for (const auto& [format, extension] :
+       {std::pair{ArchiveFormat::Zip, "zip"}, std::pair{ArchiveFormat::Tar, "tar"},
+        std::pair{ArchiveFormat::TarGzip, "gz"}, std::pair{ArchiveFormat::TarZstd, "zst"},
+        std::pair{ArchiveFormat::SevenZip, "7z"}, std::pair{ArchiveFormat::TarXz, "xz"},
+        std::pair{ArchiveFormat::TarBzip2, "bz2"}, std::pair{ArchiveFormat::Rar, "rar"},
+        std::pair{ArchiveFormat::Cab, "cab"}}) {
+    if (GetArchiveCapabilities(format).can_read)
+      filter.extensions.emplace_back(extension);
+  }
+  return filter;
+}
+
 Task<IoResult<void>> StageArchive(FileReference source, File destination) {
   auto opened = co_await source.OpenReadAsync();
   if (!opened.Succeeded()) co_return IoResult<void>::Failure(std::move(opened).Error());
@@ -60,6 +74,10 @@ ArchiveResult<void> CreateSample(const File& destination) {
   const auto picker = UseService<FilePicker>();
   const auto tasks = UseTaskScope();
   const auto temporary = UseApplication().Directories().temporary_directory;
+  const auto archive_filter = ArchiveFilter();
+  const bool can_open_archive = !state->busy && picker->CanOpenFiles() && !archive_filter.extensions.empty();
+  const bool can_save_sample =
+      !state->busy && picker->CanSaveFiles() && GetArchiveCapabilities(ArchiveFormat::Zip).can_write;
   const File staged(temporary, "archive-preview-input");
   const File sample(temporary, "archive-preview-sample.zip");
   const File extracted(temporary, "archive-preview-entry");
@@ -68,9 +86,9 @@ ArchiveResult<void> CreateSample(const File& destination) {
     Column {
       Text("Archive Preview", TextRole::Title),
       Flow {
-        Button("Open archive").With(Enabled(!state->busy && picker->CanOpenFiles())).OnClick([=] {
+        Button("Open archive").With(Enabled(can_open_archive)).OnClick([=] {
           state = {.busy = true};
-          auto selection = picker->OpenFileAsync({.name = "Archives", .extensions = {"zip", "tar", "gz", "zst"}});
+          auto selection = picker->OpenFileAsync(archive_filter);
           tasks.Launch([state, staged, selection = std::move(selection)]() mutable -> Task<void> {
             auto selected = co_await std::move(selection);
             if (!selected) {
@@ -97,7 +115,7 @@ ArchiveResult<void> CreateSample(const File& destination) {
             state = {.status = "Archive opened.", .entries = std::move(entries).Value()};
           });
         }),
-        Button("Save sample ZIP").With(Enabled(!state->busy && picker->CanSaveFiles())).OnClick([=] {
+        Button("Save sample ZIP").With(Enabled(can_save_sample)).OnClick([=] {
           (void)sample.Delete();
           auto written = CreateSample(sample);
           if (!written.Succeeded()) {

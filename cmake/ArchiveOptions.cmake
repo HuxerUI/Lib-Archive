@@ -1,0 +1,6 @@
+foreach(feature IN ITEMS ZIP TAR GZIP ZSTD)
+    option(HUXERUI_ARCHIVE_ENABLE_${feature} "Enable Lib-Archive ${feature} support" ON)
+endforeach ()
+foreach(feature IN ITEMS 7Z RAR XZ BZIP2 CAB)
+    option(HUXERUI_ARCHIVE_ENABLE_${feature} "Enable Lib-Archive ${feature} support" OFF)
+endforeach ()

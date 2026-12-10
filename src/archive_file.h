@@ -10,7 +10,7 @@
 
 namespace huxerui::archive::detail {
 
-/// libarchive converts some path metadata through LC_CTYPE on the calling thread.
+/// Scopes libarchive path conversion to a UTF-8 LC_CTYPE locale on the calling thread when available.
 class Utf8Locale {
 public:
   Utf8Locale();

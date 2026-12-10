@@ -74,10 +74,43 @@ bool SupportedArchive(struct archive* handle) {
   const int filter = archive_filter_code(handle, 0);
   if (archive_filter_count(handle) != (filter == ARCHIVE_FILTER_NONE ? 1 : 2))
     return false;
-  if (format == ARCHIVE_FORMAT_ZIP)
-    return filter == ARCHIVE_FILTER_NONE;
-  return format == ARCHIVE_FORMAT_TAR &&
-         (filter == ARCHIVE_FILTER_NONE || filter == ARCHIVE_FILTER_GZIP || filter == ARCHIVE_FILTER_ZSTD);
+  std::optional<ArchiveFormat> detected;
+  if (filter == ARCHIVE_FILTER_NONE) {
+    switch (format) {
+    case ARCHIVE_FORMAT_ZIP:
+      detected = ArchiveFormat::Zip;
+      break;
+    case ARCHIVE_FORMAT_TAR:
+      detected = ArchiveFormat::Tar;
+      break;
+    case ARCHIVE_FORMAT_7ZIP:
+      detected = ArchiveFormat::SevenZip;
+      break;
+    case ARCHIVE_FORMAT_RAR:
+    case ARCHIVE_FORMAT_RAR_V5:
+      detected = ArchiveFormat::Rar;
+      break;
+    case ARCHIVE_FORMAT_CAB:
+      detected = ArchiveFormat::Cab;
+      break;
+    }
+  } else if (format == ARCHIVE_FORMAT_TAR) {
+    switch (filter) {
+    case ARCHIVE_FILTER_GZIP:
+      detected = ArchiveFormat::TarGzip;
+      break;
+    case ARCHIVE_FILTER_ZSTD:
+      detected = ArchiveFormat::TarZstd;
+      break;
+    case ARCHIVE_FILTER_XZ:
+      detected = ArchiveFormat::TarXz;
+      break;
+    case ARCHIVE_FILTER_BZIP2:
+      detected = ArchiveFormat::TarBzip2;
+      break;
+    }
+  }
+  return detected && GetArchiveCapabilities(*detected).can_read;
 }
 
 struct ReaderSession {
@@ -87,6 +120,8 @@ struct ReaderSession {
   ArchiveError Failure(ArchiveErrorCode code = ArchiveErrorCode::InvalidData) const {
     if (input.error)
       return IoFailure(*input.error);
+    if (archive_format(handle.get()) != 0 && archive_read_has_encrypted_entries(handle.get()) > 0)
+      return Error(ArchiveErrorCode::UnsupportedFormat, "Encrypted entries are unsupported");
     return ArchiveFailure(handle.get(), code, "Could not read the archive");
   }
 
@@ -95,10 +130,35 @@ struct ReaderSession {
     input.error.reset();
     if (!handle)
       return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::Io, "Could not allocate an archive reader"));
-    if (archive_read_support_format_zip_seekable(handle.get()) != ARCHIVE_OK ||
+    if (
+#if HUXERUI_ARCHIVE_ENABLE_ZIP
+        archive_read_support_format_zip_seekable(handle.get()) != ARCHIVE_OK ||
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_TAR
         archive_read_support_format_tar(handle.get()) != ARCHIVE_OK ||
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_7Z
+        archive_read_support_format_7zip(handle.get()) != ARCHIVE_OK ||
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_RAR
+        archive_read_support_format_rar(handle.get()) != ARCHIVE_OK ||
+        archive_read_support_format_rar5(handle.get()) != ARCHIVE_OK ||
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_CAB
+        archive_read_support_format_cab(handle.get()) != ARCHIVE_OK ||
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_GZIP
         archive_read_support_filter_gzip(handle.get()) != ARCHIVE_OK ||
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_ZSTD
         archive_read_support_filter_zstd(handle.get()) != ARCHIVE_OK ||
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_XZ
+        archive_read_support_filter_xz(handle.get()) != ARCHIVE_OK ||
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_BZIP2
+        archive_read_support_filter_bzip2(handle.get()) != ARCHIVE_OK ||
+#endif
         archive_read_set_seek_callback(handle.get(), SeekInput) != ARCHIVE_OK) {
       return ArchiveResult<void>::Failure(Failure(ArchiveErrorCode::UnsupportedFormat));
     }

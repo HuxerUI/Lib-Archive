@@ -1,9 +1,20 @@
 #include "archive_internal.h"
 
+#if HUXERUI_ARCHIVE_ENABLE_GZIP
 #include <zlib.h>
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_ZSTD
 #include <zstd.h>
 #include <zstd_errors.h>
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_XZ
+#include <lzma.h>
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_BZIP2
+#include <bzlib.h>
+#endif
 
+#include <chrono>
 #include <limits>
 
 namespace huxerui::archive {
@@ -24,17 +35,34 @@ public:
   Codec(CompressionFormat format, Direction direction) : format_(format), direction_(direction) {}
 
   ~Codec() {
-    if (!gzip_initialized_)
-      return;
-    if (direction_ == Direction::Compress) {
-      deflateEnd(&gzip_);
-    } else {
-      inflateEnd(&gzip_);
+#if HUXERUI_ARCHIVE_ENABLE_GZIP
+    if (gzip_initialized_) {
+      if (direction_ == Direction::Compress)
+        deflateEnd(&gzip_);
+      else
+        inflateEnd(&gzip_);
     }
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_XZ
+    lzma_end(&xz_);
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_BZIP2
+    if (bzip2_initialized_) {
+      if (direction_ == Direction::Compress)
+        BZ2_bzCompressEnd(&bzip2_);
+      else
+        BZ2_bzDecompressEnd(&bzip2_);
+    }
+#endif
   }
 
   ArchiveResult<void> Initialize() {
+    if (!IsCompressionFormat(format_))
+      return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::InvalidArgument, "Invalid compression format"));
+    if (!IsCompressionFormatSupported(format_))
+      return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::UnsupportedFormat, "Compression format unavailable"));
     switch (format_) {
+#if HUXERUI_ARCHIVE_ENABLE_GZIP
     case CompressionFormat::Gzip: {
       constexpr int gzip_window_bits = MAX_WBITS + 16;
       const int result = direction_ == Direction::Compress ? deflateInit2(&gzip_, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
@@ -45,6 +73,8 @@ public:
         return ArchiveResult<void>::Failure(GzipFailure(result));
       break;
     }
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_ZSTD
     case CompressionFormat::Zstd:
       if (direction_ == Direction::Compress) {
         zstd_encoder_.reset(ZSTD_createCCtx());
@@ -63,6 +93,28 @@ public:
           return ArchiveResult<void>::Failure(ZstdFailure(status));
       }
       break;
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_XZ
+    case CompressionFormat::Xz: {
+      constexpr std::uint64_t decoder_memory_limit = 128ull << 20;
+      const auto status = direction_ == Direction::Compress
+                              ? lzma_easy_encoder(&xz_, 6, LZMA_CHECK_CRC64)
+                              : lzma_stream_decoder(&xz_, decoder_memory_limit, LZMA_CONCATENATED);
+      if (status != LZMA_OK)
+        return ArchiveResult<void>::Failure(XzFailure(status));
+      break;
+    }
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_BZIP2
+    case CompressionFormat::Bzip2: {
+      const auto status = direction_ == Direction::Compress ? BZ2_bzCompressInit(&bzip2_, 9, 0, 30)
+                                                            : BZ2_bzDecompressInit(&bzip2_, 0, 0);
+      bzip2_initialized_ = status == BZ_OK;
+      if (!bzip2_initialized_)
+        return ArchiveResult<void>::Failure(Bzip2Failure(status));
+      break;
+    }
+#endif
     default:
       return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::InvalidArgument, "Invalid compression format"));
     }
@@ -70,9 +122,31 @@ public:
   }
 
   ArchiveResult<Step> Transform(std::span<const std::byte> input, std::span<std::byte> output, bool eof) {
-    if (format_ == CompressionFormat::Gzip) {
+    switch (format_) {
+#if HUXERUI_ARCHIVE_ENABLE_GZIP
+    case CompressionFormat::Gzip:
       return TransformGzip(input, output, eof);
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_ZSTD
+    case CompressionFormat::Zstd:
+      return TransformZstd(input, output, eof);
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_XZ
+    case CompressionFormat::Xz:
+      return TransformXz(input, output, eof);
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_BZIP2
+    case CompressionFormat::Bzip2:
+      return TransformBzip2(input, output, eof);
+#endif
+    default:
+      return ArchiveResult<Step>::Failure(Error(ArchiveErrorCode::UnsupportedFormat, "Compression format unavailable"));
     }
+  }
+
+private:
+#if HUXERUI_ARCHIVE_ENABLE_ZSTD
+  ArchiveResult<Step> TransformZstd(std::span<const std::byte> input, std::span<std::byte> output, bool eof) {
     ZSTD_inBuffer source{input.data(), input.size(), 0};
     ZSTD_outBuffer destination{output.data(), output.size(), 0};
     const auto status =
@@ -84,19 +158,22 @@ public:
     return ArchiveResult<Step>::Success(
         {source.pos, destination.pos, status == 0 && (direction_ == Direction::Decompress || eof)});
   }
+#endif
 
-private:
   ArchiveError AllocationFailed() const {
     return Error(ArchiveErrorCode::Io, "Could not allocate a compression context");
   }
 
+#if HUXERUI_ARCHIVE_ENABLE_GZIP
   ArchiveError GzipFailure(int status) const {
     if (status == Z_MEM_ERROR)
       return AllocationFailed();
     return Error(direction_ == Direction::Decompress ? ArchiveErrorCode::InvalidData : ArchiveErrorCode::Io,
                  gzip_.msg ? gzip_.msg : "gzip operation failed");
   }
+#endif
 
+#if HUXERUI_ARCHIVE_ENABLE_ZSTD
   ArchiveError ZstdFailure(std::size_t status) const {
     const auto code = ZSTD_getErrorCode(status);
     if (code == ZSTD_error_frameParameter_windowTooLarge) {
@@ -107,7 +184,9 @@ private:
     return Error(direction_ == Direction::Decompress ? ArchiveErrorCode::InvalidData : ArchiveErrorCode::Io,
                  ZSTD_getErrorName(status));
   }
+#endif
 
+#if HUXERUI_ARCHIVE_ENABLE_GZIP
   ArchiveResult<Step> TransformGzip(std::span<const std::byte> input, std::span<std::byte> output, bool eof) {
     // Each gzip member has a separate trailer and checksum.
     if (gzip_member_complete_) {
@@ -128,14 +207,82 @@ private:
     return ArchiveResult<Step>::Success(
         {input.size() - gzip_.avail_in, output.size() - gzip_.avail_out, status == Z_STREAM_END});
   }
+#endif
+
+#if HUXERUI_ARCHIVE_ENABLE_XZ
+  ArchiveError XzFailure(lzma_ret status) const {
+    if (status == LZMA_MEM_ERROR)
+      return AllocationFailed();
+    if (status == LZMA_MEMLIMIT_ERROR)
+      return Error(ArchiveErrorCode::LimitExceeded, "XZ decoder memory limit exceeded");
+    return Error(direction_ == Direction::Decompress ? ArchiveErrorCode::InvalidData : ArchiveErrorCode::Io,
+                 "XZ operation failed (status " + std::to_string(status) + ")");
+  }
+
+  ArchiveResult<Step> TransformXz(std::span<const std::byte> input, std::span<std::byte> output, bool eof) {
+    xz_.next_in = reinterpret_cast<const std::uint8_t*>(input.data());
+    xz_.avail_in = input.size();
+    xz_.next_out = reinterpret_cast<std::uint8_t*>(output.data());
+    xz_.avail_out = output.size();
+    const auto status = lzma_code(&xz_, eof ? LZMA_FINISH : LZMA_RUN);
+    if (status != LZMA_OK && status != LZMA_STREAM_END && status != LZMA_BUF_ERROR)
+      return ArchiveResult<Step>::Failure(XzFailure(status));
+    return ArchiveResult<Step>::Success(
+        {input.size() - xz_.avail_in, output.size() - xz_.avail_out, status == LZMA_STREAM_END});
+  }
+#endif
+
+#if HUXERUI_ARCHIVE_ENABLE_BZIP2
+  ArchiveError Bzip2Failure(int status) const {
+    if (status == BZ_MEM_ERROR)
+      return AllocationFailed();
+    return Error(direction_ == Direction::Decompress ? ArchiveErrorCode::InvalidData : ArchiveErrorCode::Io,
+                 "Bzip2 operation failed (status " + std::to_string(status) + ")");
+  }
+
+  ArchiveResult<Step> TransformBzip2(std::span<const std::byte> input, std::span<std::byte> output, bool eof) {
+    if (bzip2_member_complete_) {
+      BZ2_bzDecompressEnd(&bzip2_);
+      bzip2_ = {};
+      const auto status = BZ2_bzDecompressInit(&bzip2_, 0, 0);
+      bzip2_initialized_ = status == BZ_OK;
+      if (!bzip2_initialized_)
+        return ArchiveResult<Step>::Failure(Bzip2Failure(status));
+      bzip2_member_complete_ = false;
+    }
+    bzip2_.next_in = reinterpret_cast<char*>(const_cast<std::byte*>(input.data()));
+    bzip2_.avail_in = static_cast<unsigned>(input.size());
+    bzip2_.next_out = reinterpret_cast<char*>(output.data());
+    bzip2_.avail_out = static_cast<unsigned>(output.size());
+    const auto status = direction_ == Direction::Compress ? BZ2_bzCompress(&bzip2_, eof ? BZ_FINISH : BZ_RUN)
+                                                          : BZ2_bzDecompress(&bzip2_);
+    if (status != BZ_OK && status != BZ_RUN_OK && status != BZ_FINISH_OK && status != BZ_STREAM_END)
+      return ArchiveResult<Step>::Failure(Bzip2Failure(status));
+    bzip2_member_complete_ = direction_ == Direction::Decompress && status == BZ_STREAM_END;
+    return ArchiveResult<Step>::Success(
+        {input.size() - bzip2_.avail_in, output.size() - bzip2_.avail_out, status == BZ_STREAM_END});
+  }
+#endif
 
   CompressionFormat format_;
   Direction direction_;
+#if HUXERUI_ARCHIVE_ENABLE_GZIP
   z_stream gzip_{};
   bool gzip_initialized_ = false;
   bool gzip_member_complete_ = false;
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_ZSTD
   std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> zstd_encoder_{nullptr, ZSTD_freeCCtx};
   std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> zstd_decoder_{nullptr, ZSTD_freeDCtx};
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_XZ
+  lzma_stream xz_ = LZMA_STREAM_INIT;
+#endif
+#if HUXERUI_ARCHIVE_ENABLE_BZIP2
+  bz_stream bzip2_{};
+  bool bzip2_initialized_ = false;
+  bool bzip2_member_complete_ = false;
+#endif
 };
 
 class Transfer {
@@ -229,7 +376,13 @@ Task<ByteCount> RunAsync(AsyncInputStream input, AsyncOutputStream output, Compr
   Bytes incoming;
   std::span<const std::byte> pending;
   bool eof = false;
+  std::size_t iterations = 0;
   while (!transfer.done) {
+    if (++iterations == 64) {
+      // Bound synchronous coroutine chains and let the UI process pending work.
+      iterations = 0;
+      co_await Delay(std::chrono::milliseconds(0));
+    }
     if (transfer.needs_input) {
       auto result = co_await input.ReadAsync(ChunkSize);
       if (!result.Succeeded())
@@ -261,14 +414,14 @@ ArchiveResult<std::uint64_t> CompressStream(InputStream input, OutputStream outp
   return Run(std::move(input), std::move(output), format, Direction::Compress, Unlimited);
 }
 
-ArchiveResult<std::uint64_t> DecompressStream(InputStream input, OutputStream output, CompressionFormat format,
-                                              std::uint64_t max_output_bytes) {
-  return Run(std::move(input), std::move(output), format, Direction::Decompress, max_output_bytes);
-}
-
 Task<ArchiveResult<std::uint64_t>> CompressStreamAsync(AsyncInputStream input, AsyncOutputStream output,
                                                        CompressionFormat format) {
   return RunAsync(std::move(input), std::move(output), format, Direction::Compress, Unlimited);
+}
+
+ArchiveResult<std::uint64_t> DecompressStream(InputStream input, OutputStream output, CompressionFormat format,
+                                              std::uint64_t max_output_bytes) {
+  return Run(std::move(input), std::move(output), format, Direction::Decompress, max_output_bytes);
 }
 
 Task<ArchiveResult<std::uint64_t>> DecompressStreamAsync(AsyncInputStream input, AsyncOutputStream output,

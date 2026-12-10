@@ -1,7 +1,36 @@
+import std;
 import mcpp;
 import huxerui.rules;
+import mcpp.deps.cmake;
 
 int main() {
+    mcpp::deps::cmake::options dependencies;
+    dependencies.source = "cmake";
+    dependencies.name = "archive-dependencies";
+    dependencies.libraries = {"huxerui_archive_dep_archive"};
+    for (const auto& [feature, option] : std::array{
+             std::pair{"zip", "ZIP"}, std::pair{"tar", "TAR"},
+             std::pair{"gzip", "GZIP"}, std::pair{"zstd", "ZSTD"},
+             std::pair{"7z", "7Z"}, std::pair{"rar", "RAR"},
+             std::pair{"xz", "XZ"}, std::pair{"bzip2", "BZIP2"}, std::pair{"cab", "CAB"}}) {
+        const bool enabled = mcpp::has_feature(feature);
+        const std::string name = std::string("HUXERUI_ARCHIVE_ENABLE_") + option;
+        mcpp::cxxflag(("-D" + name + (enabled ? "=1" : "=0")).c_str());
+        dependencies.cache_args.push_back("-D" + name + (enabled ? "=ON" : "=OFF"));
+    }
+    if (mcpp::has_feature("zip") || mcpp::has_feature("gzip") || mcpp::has_feature("7z") || mcpp::has_feature("cab"))
+        dependencies.libraries.push_back("huxerui_archive_dep_zlib");
+    if (mcpp::has_feature("zstd"))
+        dependencies.libraries.push_back("huxerui_archive_dep_zstd");
+    if (mcpp::has_feature("7z") || mcpp::has_feature("xz")) {
+        dependencies.libraries.push_back("huxerui_archive_dep_lzma");
+        mcpp::cxxflag("-DLZMA_API_STATIC");
+    }
+    if (mcpp::has_feature("bzip2"))
+        dependencies.libraries.push_back("huxerui_archive_dep_bzip2");
+    mcpp::cxxflag("-DLIBARCHIVE_STATIC");
+    if (!mcpp::deps::cmake::use(dependencies))
+        return 1;
     return huxerui::rules::configure({
         .resources = "resources",
         .resource_namespace = "huxerui_archive",
