@@ -8,7 +8,7 @@ files into memory, or extract them to disk.
 
 | Format | Operations |
 | --- | --- |
-| ZIP (`.zip`), TAR (`.tar`), compressed TAR (`.tar.gz`, `.tar.zst`) | Create, list, read an entry, extract an entry, or extract the full archive |
+| ZIP (`.zip`), TAR (`.tar`), compressed TAR (`.tar.gz`, `.tar.zst`) | Create, list, read an entry, extract selected entries, or extract the full archive |
 | gzip (`.gz`), Zstandard (`.zst`) | Compress or decompress a byte stream using synchronous or asynchronous HuxerUI streams |
 
 ## Installation
@@ -89,6 +89,24 @@ output limit as extraction. Paths match case-sensitively. Both operations report
 `DuplicateEntryPath` when multiple entries match, before reading or writing the
 selected entry. Compressed TAR may require a full scan followed by a second pass.
 
+Use `ExtractEntries(paths, destination_directory)` to extract a selection in one
+traversal, preserving relative paths and creating parent directories as needed.
+Paths are case-sensitive. Selecting a directory recursively includes all descendants
+and empty directories. A trailing slash is optional, and a directory can be selected
+even when only its descendants have entries in the archive. Repeated and overlapping
+selections extract each entry once. An empty selection succeeds without accessing
+the destination. Extraction rules apply to selected entries. The scan continues
+to the end to detect repeated selected paths. A missing path
+returns `EntryNotFound`, and an ambiguous selected path returns `DuplicateEntryPath`.
+Files already extracted remain if either error is found later in the scan.
+
+For an open `ArchiveReader` named `reader`, select a directory tree and one file:
+
+```cpp
+const std::string_view paths[] = {"assets/", "config/settings.json"};
+auto result = reader.ExtractEntries(paths, File("output"));
+```
+
 Use `ArchiveWriter::Create(destination, format)` to choose the entries in the archive.
 Add in-memory content with `AddEntry("config/settings.json", bytes)`, local files and
 directory trees with `AddPath()`, or an explicit directory with `AddDirectory()`.
@@ -102,9 +120,10 @@ destination tree for the duration of the operation. Completed files remain if a
 later entry fails.
 
 `ArchiveReadOptions` defaults to 100,000 entries per traversal and 1 GiB of actual
-decompressed output per call. Whole-archive extraction shares the byte limit
-across all files. Pass custom options to `ArchiveReader::Open()` or
-`ExtractArchive()` to change either limit. `ReadEntry()` holds the full output in memory.
+decompressed output per call. Batch and whole-archive extraction share the byte
+limit across all selected files. Skipped entries still count toward the entry limit.
+Pass custom options to `ArchiveReader::Open()` or `ExtractArchive()` to change
+either limit. `ReadEntry()` holds the full output in memory.
 
 ## Stream compression
 

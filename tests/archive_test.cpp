@@ -63,6 +63,118 @@ void WriteTarFixture(const File& file, std::span<const std::string_view> names, 
   Require(file.WriteBytes(std::span(data).first(size)), "Save fixture");
 }
 
+void CheckExtractEntries(ArchiveFormat format, const File& root, const Bytes& payload) {
+  Require(root.CreateDirectory(), "Create batch test directory");
+  File archive(root, "selection");
+  auto writer = Value(ArchiveWriter::Create(archive, format));
+  Value(writer.AddEntry("tree/nested/data", payload));
+  Value(writer.AddEntry("tree/implicit/leaf", {}));
+  Value(writer.AddEntry("tree/empty-file", {}));
+  Value(writer.AddEntry("tree-other/file", {}));
+  Value(writer.AddEntry("unselected", payload));
+  Value(writer.AddDirectory("tree/empty"));
+  Value(writer.AddDirectory("tree/nested"));
+  Value(writer.AddDirectory("tree"));
+  Value(writer.AddEntry("standalone", payload));
+  Value(writer.Finish());
+
+  auto reader = Value(ArchiveReader::Open(archive, {.max_output_bytes = 2 * payload.size()}));
+  const std::array<std::string_view, 6> paths{
+      "standalone", "tree/", "tree/nested/data", "tree", "tree/empty-file", "tree/"};
+  File destination(root, "selected");
+  Require(destination.CreateDirectory(), "Create batch destination");
+  Value(reader.ExtractEntries(paths, destination));
+  File tree(destination, "tree");
+  Require(IoValue(File(File(tree, "nested"), "data").ReadBytes()) == payload &&
+              IoValue(File(destination, "standalone").ReadBytes()) == payload,
+          "Extract overlapping selections once within the shared byte budget");
+  Require(File(tree, "empty").IsDirectory() && IoValue(File(tree, "empty-file").ReadBytes()).empty() &&
+              File(File(tree, "implicit"), "leaf").Exists(),
+          "Recursively extract empty entries and children preceding directory headers");
+  Require(!File(destination, "tree-other").Exists() && !File(destination, "unselected").Exists(),
+          "Match directory boundaries and skip unselected entries");
+
+  auto conflict = reader.ExtractEntries(paths, destination);
+  Require(!conflict.Succeeded() && conflict.Error().io_error &&
+              conflict.Error().io_error->code == IoErrorCode::AlreadyExists &&
+              IoValue(File(File(tree, "nested"), "data").ReadBytes()) == payload,
+          "Preserve existing files during batch extraction");
+
+  File absent(root, "absent");
+  Value(reader.ExtractEntries({}, absent));
+  Require(!absent.Exists(), "An empty selection does not access the destination");
+  auto missing_destination = reader.ExtractEntries(paths, absent);
+  Require(!missing_destination.Succeeded() && missing_destination.Error().io_error &&
+              missing_destination.Error().io_error->code == IoErrorCode::NotFound && !absent.Exists(),
+          "Require an existing batch destination");
+
+  File invalid_destination(root, "invalid");
+  Require(invalid_destination.CreateDirectory(), "Create invalid selection destination");
+  for (const auto invalid : {std::string_view{}, std::string_view("bad\0path", 8)}) {
+    const std::array<std::string_view, 2> invalid_paths{"tree", invalid};
+    auto result = reader.ExtractEntries(invalid_paths, invalid_destination);
+    Require(!result.Succeeded() && result.Error().code == ArchiveErrorCode::InvalidArgument &&
+                !File(invalid_destination, "tree").Exists(),
+            "Validate every requested path before extracting");
+  }
+
+  File file_only(root, "file-only");
+  Require(file_only.CreateDirectory(), "Create file selection destination");
+  const std::array<std::string_view, 1> file_path{"tree/nested/data"};
+  Value(reader.ExtractEntries(file_path, file_only));
+  Require(IoValue(File(File(File(file_only, "tree"), "nested"), "data").ReadBytes()) == payload &&
+              !File(File(file_only, "tree"), "implicit").Exists(),
+          "Extract an individual file and create its parents");
+
+  File implicit(root, "implicit");
+  Require(implicit.CreateDirectory(), "Create implicit directory destination");
+  const std::array<std::string_view, 1> implicit_path{"tree/implicit/"};
+  Value(reader.ExtractEntries(implicit_path, implicit));
+  Require(File(File(File(implicit, "tree"), "implicit"), "leaf").Exists() &&
+              !File(File(implicit, "tree"), "nested").Exists(),
+          "Select a directory without an explicit directory entry");
+
+  File missing(root, "missing");
+  Require(missing.CreateDirectory(), "Create missing path destination");
+  const std::array<std::string_view, 2> missing_paths{"TREE", "standalone"};
+  auto not_found = reader.ExtractEntries(missing_paths, missing);
+  Require(!not_found.Succeeded() && not_found.Error().code == ArchiveErrorCode::EntryNotFound &&
+              IoValue(File(missing, "standalone").ReadBytes()) == payload && !File(missing, "tree").Exists(),
+          "Match paths case-sensitively and retain completed files when a requested path is missing");
+
+  File zero(root, "zero");
+  Require(zero.CreateDirectory(), "Create zero byte budget destination");
+  auto zero_reader = Value(ArchiveReader::Open(archive, {.max_output_bytes = 0}));
+  const std::array<std::string_view, 1> empty_path{"tree/empty"};
+  Value(zero_reader.ExtractEntries(empty_path, zero));
+  Require(File(File(zero, "tree"), "empty").IsDirectory() &&
+              !File(File(zero, "tree"), "empty-file").Exists(),
+          "Skip file data outside the selection without using the output budget");
+
+  File limited(root, "limited");
+  Require(limited.CreateDirectory(), "Create bounded batch destination");
+  auto limited_reader = Value(ArchiveReader::Open(archive, {.max_output_bytes = payload.size()}));
+  auto oversized = limited_reader.ExtractEntries(paths, limited);
+  Require(!oversized.Succeeded() && oversized.Error().code == ArchiveErrorCode::LimitExceeded &&
+              IoValue(File(File(File(limited, "tree"), "nested"), "data").ReadBytes()) == payload &&
+              !File(limited, "standalone").Exists(),
+          "Share the output budget in archive order and remove an incomplete file");
+
+  File count_limited(root, "count-limited");
+  Require(count_limited.CreateDirectory(), "Create entry count limit destination");
+  auto count_reader = Value(ArchiveReader::Open(archive, {.max_entries = 1}));
+  auto too_many = count_reader.ExtractEntries(file_path, count_limited);
+  Require(!too_many.Succeeded() && too_many.Error().code == ArchiveErrorCode::LimitExceeded &&
+              File(File(File(count_limited, "tree"), "nested"), "data").Exists(),
+          "Continue scanning after all selections match and count skipped entries");
+
+  auto moved = std::move(reader);
+  auto invalid_state = reader.ExtractEntries({}, absent);
+  Require(!invalid_state.Succeeded() && invalid_state.Error().code == ArchiveErrorCode::InvalidState,
+          "Reject batch extraction on a moved reader");
+  Value(moved.ExtractEntries({}, absent));
+}
+
 int main(int argc, char** argv) {
   Require(argc == 2, "Missing test directory");
   File root(argv[1]);
@@ -189,6 +301,8 @@ int main(int argc, char** argv) {
             "Enforce the cumulative read limit");
     auto exact = Value(ArchiveReader::Open(archive, {.max_output_bytes = payload.size()}));
     Require(Value(exact.ReadEntry(name)) == payload, "Read an entry exactly at the limit");
+
+    CheckExtractEntries(formats[index], File(output, "batch-" + std::to_string(index)), payload);
   }
 
   for (const auto format : {CompressionFormat::Gzip, CompressionFormat::Zstd}) {
@@ -235,6 +349,33 @@ int main(int argc, char** argv) {
     auto read = reader.ReadEntry(repeated.front());
     Require(!read.Succeeded() && read.Error().code == ArchiveErrorCode::DuplicateEntryPath,
             "Reject ambiguous paths when reading");
+    auto batch = reader.ExtractEntries(repeated, output);
+    Require(!batch.Succeeded() && batch.Error().code == ArchiveErrorCode::DuplicateEntryPath &&
+                destination.Exists() && IoValue(destination.ReadBytes()).empty(),
+            "Report a repeated selected path after retaining the first completed entry");
+  }
+  {
+    const std::array<std::string_view, 2> repeated_children{"tree/file", "tree/./file"};
+    WriteTarFixture(fixture, repeated_children, AE_IFREG);
+    auto reader = Value(ArchiveReader::Open(fixture));
+    File destination(output, "repeated-children");
+    Require(destination.CreateDirectory(), "Create repeated children destination");
+    const std::array<std::string_view, 1> paths{"tree"};
+    auto result = reader.ExtractEntries(paths, destination);
+    Require(!result.Succeeded() && result.Error().code == ArchiveErrorCode::DuplicateEntryPath &&
+                File(File(destination, "tree"), "file").Exists(),
+            "Detect repeated output paths within a recursive selection");
+  }
+  {
+    const std::array<std::string_view, 4> names{"../outside", "duplicate", "duplicate", "safe"};
+    WriteTarFixture(fixture, names, AE_IFREG);
+    auto reader = Value(ArchiveReader::Open(fixture));
+    File destination(output, "safe-selection");
+    Require(destination.CreateDirectory(), "Create safe selection destination");
+    const std::array<std::string_view, 1> paths{"safe"};
+    Value(reader.ExtractEntries(paths, destination));
+    Require(File(destination, "safe").Exists() && !File(destination, "duplicate").Exists(),
+            "Skip unsafe and repeated entries outside the selection");
   }
   auto rejects_fixture = [&](std::string_view path, int type, bool hardlink = false) {
     WriteTarFixture(fixture, std::span(&path, 1), type, hardlink);
@@ -243,10 +384,17 @@ int main(int argc, char** argv) {
     Require(!result.Succeeded() && result.Error().code == ArchiveErrorCode::UnsafeEntry, "Reject unsafe entry");
     auto read = reader.ReadEntry(path);
     Require(!read.Succeeded() && read.Error().code == ArchiveErrorCode::UnsafeEntry, "Reject unsafe reads");
+    const auto selected_path = path.starts_with("tree/") ? std::string_view("tree") : path;
+    auto batch = reader.ExtractEntries(std::span(&selected_path, 1), output);
+    Require(!batch.Succeeded() && batch.Error().code == ArchiveErrorCode::UnsafeEntry,
+            "Reject unsafe entries selected directly or through a directory");
   };
   rejects_fixture("../outside", AE_IFREG);
   rejects_fixture("symbolic", AE_IFLNK);
   rejects_fixture("hard", AE_IFREG, true);
+  rejects_fixture("tree/../outside", AE_IFREG);
+  rejects_fixture("tree/symbolic", AE_IFLNK);
+  rejects_fixture("tree/hard", AE_IFREG, true);
   Require(!File(root, "outside").Exists(), "Extraction stayed under the destination");
 
   std::cout << "Archive and compression checks passed.\n";

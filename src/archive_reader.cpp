@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <type_traits>
+#include <unordered_set>
 
 namespace huxerui::archive {
 namespace {
@@ -184,6 +186,26 @@ ArchiveResult<void> WriteExtractedFile(ReaderSession& session, const File& desti
   return result;
 }
 
+ArchiveResult<void> ExtractCurrentEntry(ReaderSession& session, archive_entry* entry, std::string_view path,
+                                       const std::filesystem::path& root, std::uint64_t& remaining) {
+  const auto kind = GetEntryKind(entry);
+  const auto safe = SafeEntryPath(path);
+  if (!safe || kind == EntryKind::Other || (safe->empty() && kind != EntryKind::Directory)) {
+    return ArchiveResult<void>::Failure(
+        Error(ArchiveErrorCode::UnsafeEntry, std::string("Unsafe archive entry: ").append(path)));
+  }
+  if (safe->empty())
+    return ArchiveResult<void>::Success();
+
+  const auto relative = Utf8Path(*safe);
+  auto result = CreateEntryDirectories(root, kind == EntryKind::Directory ? relative : relative.parent_path());
+  if (!result.Succeeded())
+    return result;
+  if (kind == EntryKind::File)
+    return WriteExtractedFile(session, File((root / relative).u8string()), remaining);
+  return ArchiveResult<void>::Success();
+}
+
 } // namespace
 
 struct ArchiveReader::Impl {
@@ -343,6 +365,67 @@ ArchiveResult<void> ArchiveReader::ExtractEntry(std::string_view entry_path, con
   });
 }
 
+ArchiveResult<void> ArchiveReader::ExtractEntries(std::span<const std::string_view> entry_paths,
+                                                const File& destination_directory) {
+  if (!impl_)
+    return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::InvalidState, "Archive reader has been moved"));
+  std::map<std::string, bool, std::less<>> requested;
+  for (const auto path : entry_paths) {
+    if (path.empty() || path.find('\0') != std::string_view::npos)
+      return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::InvalidArgument, "Invalid archive entry path"));
+    auto safe = SafeEntryPath(path);
+    if (!safe)
+      return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::UnsafeEntry, "Unsafe archive entry path"));
+    requested.emplace(std::move(*safe), false);
+  }
+  if (requested.empty())
+    return ArchiveResult<void>::Success();
+
+  auto directory = ResolveDirectory(FilePath(destination_directory));
+  if (!directory.Succeeded())
+    return ArchiveResult<void>::Failure(std::move(directory).Error());
+  const auto& root = directory.Value();
+  auto remaining = impl_->options.max_output_bytes;
+  std::unordered_set<std::string> extracted_paths;
+  auto result = impl_->Visit([&](ReaderSession& session, archive_entry* entry, std::string_view path) -> ArchiveResult<bool> {
+    const auto safe = SafeEntryPath(path);
+    auto prefix = safe ? std::string_view(*safe) : path;
+    while (prefix.starts_with("./"))
+      prefix.remove_prefix(2);
+    const auto output_path = prefix;
+    bool selected = false;
+    // Match ancestors before seeing their directory headers, including implicit directories.
+    while (true) {
+      if (auto match = requested.find(prefix); match != requested.end()) {
+        match->second = true;
+        selected = true;
+      }
+      if (prefix.empty())
+        break;
+      const auto slash = prefix.rfind('/');
+      prefix = slash == std::string_view::npos ? std::string_view{} : prefix.substr(0, slash);
+    }
+    if (!selected)
+      return ArchiveResult<bool>::Success(false);
+    if (!extracted_paths.emplace(output_path).second) {
+      return ArchiveResult<bool>::Failure(Error(
+          ArchiveErrorCode::DuplicateEntryPath, std::string("Archive contains multiple entries at path: ").append(path)));
+    }
+    auto extracted = ExtractCurrentEntry(session, entry, path, root, remaining);
+    if (!extracted.Succeeded())
+      return ArchiveResult<bool>::Failure(std::move(extracted).Error());
+    return ArchiveResult<bool>::Success(false);
+  });
+  if (!result.Succeeded())
+    return result;
+  for (const auto& [path, found] : requested) {
+    if (!found)
+      return ArchiveResult<void>::Failure(
+          Error(ArchiveErrorCode::EntryNotFound, std::string("Archive entry was not found: ").append(path)));
+  }
+  return ArchiveResult<void>::Success();
+}
+
 ArchiveResult<void> ArchiveReader::ExtractAll(const File& destination_directory) {
   if (!impl_)
     return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::InvalidState, "Archive reader has been moved"));
@@ -352,24 +435,9 @@ ArchiveResult<void> ArchiveReader::ExtractAll(const File& destination_directory)
   const auto& root = directory.Value();
   auto remaining = impl_->options.max_output_bytes;
   return impl_->Visit([&](ReaderSession& session, archive_entry* entry, std::string_view path) -> ArchiveResult<bool> {
-    const auto kind = GetEntryKind(entry);
-    const auto safe = SafeEntryPath(path);
-    if (!safe || kind == EntryKind::Other || (safe->empty() && kind != EntryKind::Directory)) {
-      return ArchiveResult<bool>::Failure(
-          Error(ArchiveErrorCode::UnsafeEntry, std::string("Unsafe archive entry: ").append(path)));
-    }
-    if (safe->empty())
-      return ArchiveResult<bool>::Success(false);
-
-    const auto relative = Utf8Path(*safe);
-    auto result = CreateEntryDirectories(root, kind == EntryKind::Directory ? relative : relative.parent_path());
+    auto result = ExtractCurrentEntry(session, entry, path, root, remaining);
     if (!result.Succeeded())
       return ArchiveResult<bool>::Failure(std::move(result).Error());
-    if (kind == EntryKind::File) {
-      result = WriteExtractedFile(session, File((root / relative).u8string()), remaining);
-      if (!result.Succeeded())
-        return ArchiveResult<bool>::Failure(std::move(result).Error());
-    }
     return ArchiveResult<bool>::Success(false);
   });
 }

@@ -63,7 +63,7 @@ struct ArchiveReadOptions {
   /// Defaults to 100,000.
   std::uint64_t max_entries = 100'000;
   /// Maximum bytes returned by ReadEntry() or written by ExtractEntry() per call.
-  /// ExtractAll() and ExtractArchive() share one budget across all files in the call.
+  /// ExtractEntries(), ExtractAll(), and ExtractArchive() share one budget across all files in the call.
   /// Counts actual decompressed output, including zero-filled sparse ranges. Defaults to 1 GiB.
   std::uint64_t max_output_bytes = 1ull << 30;
 };
@@ -99,6 +99,18 @@ public:
   /// @param destination Complete output file path. Its parent must exist and the caller must
   /// control the path throughout extraction.
   ArchiveResult<void> ExtractEntry(std::string_view entry_path, const File& destination);
+
+  /// @brief Extracts selected files and directory trees in one traversal, preserving relative paths.
+  /// Uses the same path safety and overwrite rules as ExtractAll(). Repeated input paths are ignored.
+  /// Missing paths return EntryNotFound; repeated selected paths in the archive return DuplicateEntryPath.
+  /// Scans to the end to check uniqueness. Completed entries remain on failure.
+  /// All selected files share the output byte limit. Skipped entries count toward the entry count limit.
+  /// @param entry_paths Safe, case-sensitive relative file or directory paths, borrowed until return.
+  /// Directory paths recursively include descendants, even without an explicit directory entry.
+  /// A trailing slash is optional. Overlapping selections extract each entry once.
+  /// Empty or NUL-containing paths return InvalidArgument. An empty list succeeds without accessing the destination.
+  /// @param destination_directory Existing directory whose tree remains under the caller's control during extraction.
+  ArchiveResult<void> ExtractEntries(std::span<const std::string_view> entry_paths, const File& destination_directory);
 
   /// @brief Extracts ordinary files and directories.
   /// Entries with unsafe paths, links, or special file kinds cause failure. Existing files are preserved
