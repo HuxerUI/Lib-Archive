@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <type_traits>
 
@@ -117,6 +118,69 @@ void CheckArchive(ArchiveFormat format, const File& root, const Bytes& payload) 
   Require(IoValue(File(all, "other.bin").ReadBytes()) == payload, "Extract a complete archive");
   if (format != ArchiveFormat::Cab)
     Require(File(all, "empty-directory").IsDirectory(), "Preserve explicit empty directories");
+
+  // Exercise RandomAccessStream, BufferReference, Bytes, indexed reads, and streaming entry decompression.
+  auto stream_reader = Value(ArchiveReader::Open(IoValue(archive.OpenRandomAccess())));
+  Require(Value(stream_reader.ReadEntryAt(0)) == payload, "Read first entry by index from RandomAccessStream");
+  auto out_of_bounds = stream_reader.ReadEntryAt(entries.size());
+  Require(!out_of_bounds.Succeeded() && out_of_bounds.Error().code == ArchiveErrorCode::EntryNotFound,
+          "Reject out-of-range entry index");
+
+  auto archive_bytes = IoValue(archive.ReadBytes());
+  auto owned_buf = std::make_shared<Bytes>(archive_bytes);
+  auto buf_reader = Value(ArchiveReader::Open(BufferReference(*owned_buf, owned_buf)));
+  auto entry_stream = Value(buf_reader.OpenEntryStream(Name));
+  buf_reader = Value(ArchiveReader::Open(Bytes(archive_bytes))); // Drop original reader while stream stays alive.
+  Bytes streamed;
+  Bytes scratch(113);
+  while (true) {
+    const auto n = IoValue(entry_stream.Read(scratch));
+    if (n == 0)
+      break;
+    streamed.insert(streamed.end(), scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(n));
+  }
+  Require(streamed == payload, "Stream-decompress an entry even after the reader is replaced");
+
+  auto bounded_stream_reader =
+      Value(ArchiveReader::Open(Bytes(archive_bytes), {.max_output_bytes = payload.size() - 1}));
+  auto bounded_stream = Value(bounded_stream_reader.OpenEntryStreamAt(0));
+  bool saw_too_large = false;
+  while (true) {
+    auto r = bounded_stream.Read(scratch);
+    if (!r.Succeeded()) {
+      Require(r.Error().code == IoErrorCode::TooLarge, "Streaming entry read maps limit exceeded to TooLarge");
+      saw_too_large = true;
+      break;
+    }
+    if (r.Value() == 0)
+      break;
+  }
+  Require(saw_too_large, "Enforce output byte limit during streaming entry decompression");
+
+  Bytes mem_archive;
+  bool mem_closed = false;
+  auto mem_sink = OutputStream::FromWriter(
+      [&mem_archive](std::span<const std::byte> chunk) -> IoResult<void> {
+        mem_archive.insert(mem_archive.end(), chunk.begin(), chunk.end());
+        return IoResult<void>::Success();
+      },
+      [&mem_closed]() -> IoResult<void> {
+        mem_closed = true;
+        return IoResult<void>::Success();
+      });
+  auto stream_created = ArchiveWriter::Create(std::move(mem_sink), format);
+  if (format == ArchiveFormat::Cab) {
+    Require(!stream_created.Succeeded() && stream_created.Error().code == ArchiveErrorCode::UnsupportedFormat &&
+                !mem_closed && mem_archive.empty(),
+            "CAB rejects sequential OutputStream writers without touching the stream");
+  } else {
+    auto mem_writer = Value(std::move(stream_created));
+    Value(mem_writer.AddEntry(Name, payload));
+    Value(mem_writer.Finish());
+    Require(mem_closed && !mem_archive.empty(), "OutputStream writer closes destination on Finish");
+    auto mem_reader = Value(ArchiveReader::Open(std::move(mem_archive)));
+    Require(Value(mem_reader.ReadEntry(Name)) == payload, "Round-trip archive created through OutputStream");
+  }
 
   if (format == ArchiveFormat::Cab) {
     File empty(root, "empty");

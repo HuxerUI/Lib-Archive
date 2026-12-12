@@ -28,6 +28,7 @@ private:
 #endif
 };
 
+bool IsUtf8(std::string_view text);
 std::filesystem::path Utf8Path(std::string_view path);
 std::filesystem::path FilePath(const File& file);
 ArchiveError FileSystemError(const std::filesystem::path& path, std::error_code error);

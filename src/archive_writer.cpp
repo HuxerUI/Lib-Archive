@@ -74,9 +74,10 @@ ArchiveError DuplicatePath() {
 struct ArchiveWriter::Impl {
   enum class State { Writing, Failed, Finished };
 
-  File destination;
+  std::optional<File> destination;
   ArchiveFormat format;
-  std::optional<RandomAccessStream> output;
+  std::optional<RandomAccessStream> random_output;
+  std::optional<OutputStream> stream_output;
   std::uint64_t offset = 0;
   std::optional<IoError> error;
   std::map<std::string, EntryKind, std::less<>> entries;
@@ -86,7 +87,7 @@ struct ArchiveWriter::Impl {
   std::unique_ptr<CabWriter> cab;
 #endif
 
-  Impl(File file, ArchiveFormat archive_format) : destination(std::move(file)), format(archive_format) {}
+  Impl(std::optional<File> file, ArchiveFormat archive_format) : destination(std::move(file)), format(archive_format) {}
 
   ~Impl() {
     if (handle && state != State::Finished)
@@ -99,7 +100,9 @@ struct ArchiveWriter::Impl {
       writer.error = IoError{IoErrorCode::TooLarge, "Archive output exceeds the supported file size"};
       return -1;
     }
-    auto result = writer.output->WriteAt(writer.offset, {static_cast<const std::byte*>(bytes), size});
+    const std::span<const std::byte> span{static_cast<const std::byte*>(bytes), size};
+    auto result = writer.stream_output ? writer.stream_output->Write(span)
+                                       : writer.random_output->WriteAt(writer.offset, span);
     if (!result.Succeeded()) {
       writer.error = std::move(result).Error();
       return -1;
@@ -235,13 +238,15 @@ struct ArchiveWriter::Impl {
       return ArchiveResult<void>::Failure(
           Error(ArchiveErrorCode::UnsafeEntry, "Source is a symbolic link or a special file"));
     }
-    std::error_code error;
-    if (std::filesystem::equivalent(file_path, FilePath(destination), error)) {
-      return ArchiveResult<void>::Failure(
-          Error(ArchiveErrorCode::InvalidArgument, "Source contains the output archive"));
+    if (destination) {
+      std::error_code error;
+      if (std::filesystem::equivalent(file_path, FilePath(*destination), error)) {
+        return ArchiveResult<void>::Failure(
+            Error(ArchiveErrorCode::InvalidArgument, "Source contains the output archive"));
+      }
+      if (error)
+        return ArchiveResult<void>::Failure(FileSystemError(file_path, error));
     }
-    if (error)
-      return ArchiveResult<void>::Failure(FileSystemError(file_path, error));
     auto input = source.OpenRandomAccess();
     if (!input.Succeeded())
       return ArchiveResult<void>::Failure(IoFailure(std::move(input).Error()));
@@ -294,10 +299,10 @@ ArchiveResult<ArchiveWriter> ArchiveWriter::Create(const File& destination, Arch
       format == ArchiveFormat::Cab ? FileAccessMode::ReadWrite : FileAccessMode::WriteOnly, FileOpenMode::CreateNew);
   if (!created.Succeeded())
     return ArchiveResult<ArchiveWriter>::Failure(IoFailure(std::move(created).Error()));
-  impl->output.emplace(std::move(created).Value());
+  impl->random_output.emplace(std::move(created).Value());
 #if HUXERUI_ARCHIVE_ENABLE_CAB
   if (format == ArchiveFormat::Cab) {
-    impl->cab = std::make_unique<CabWriter>(*impl->output);
+    impl->cab = std::make_unique<CabWriter>(*impl->random_output);
     return ArchiveResult<ArchiveWriter>::Success(ArchiveWriter(std::move(impl)));
   }
 #endif
@@ -305,6 +310,33 @@ ArchiveResult<ArchiveWriter> ArchiveWriter::Create(const File& destination, Arch
     auto error = impl->Failure();
     impl.reset();
     (void)destination.Delete();
+    return ArchiveResult<ArchiveWriter>::Failure(std::move(error));
+  }
+  return ArchiveResult<ArchiveWriter>::Success(ArchiveWriter(std::move(impl)));
+}
+
+ArchiveResult<ArchiveWriter> ArchiveWriter::Create(OutputStream destination, ArchiveFormat format) {
+  if (!IsArchiveFormat(format))
+    return ArchiveResult<ArchiveWriter>::Failure(Error(ArchiveErrorCode::InvalidArgument, "Invalid archive format"));
+  if (!GetArchiveCapabilities(format).can_write)
+    return ArchiveResult<ArchiveWriter>::Failure(
+        Error(ArchiveErrorCode::UnsupportedFormat, "Archive writer unavailable"));
+  if (format == ArchiveFormat::Cab) {
+    return ArchiveResult<ArchiveWriter>::Failure(
+        Error(ArchiveErrorCode::UnsupportedFormat, "CAB creation requires a random-access file destination"));
+  }
+  const Utf8Locale locale;
+  auto impl = std::make_unique<Impl>(std::nullopt, format);
+  impl->handle.reset(archive_write_new());
+  if (!impl->handle)
+    return ArchiveResult<ArchiveWriter>::Failure(Error(ArchiveErrorCode::Io, "Could not allocate an archive writer"));
+  auto configured = ConfigureWriter(impl->handle.get(), format);
+  if (!configured.Succeeded())
+    return ArchiveResult<ArchiveWriter>::Failure(std::move(configured).Error());
+  impl->stream_output.emplace(std::move(destination));
+  if (archive_write_open(impl->handle.get(), impl.get(), nullptr, Impl::Write, nullptr) != ARCHIVE_OK) {
+    auto error = impl->Failure();
+    impl.reset();
     return ArchiveResult<ArchiveWriter>::Failure(std::move(error));
   }
   return ArchiveResult<ArchiveWriter>::Success(ArchiveWriter(std::move(impl)));
@@ -345,19 +377,21 @@ ArchiveResult<void> ArchiveWriter::AddPath(std::string_view entry_path, const Fi
   auto parent = ResolveDirectory(source_path.parent_path());
   if (!parent.Succeeded())
     return ArchiveResult<void>::Failure(std::move(parent).Error());
-  std::error_code error;
-  const auto destination = std::filesystem::canonical(FilePath(impl_->destination), error);
-  if (error)
-    return ArchiveResult<void>::Failure(FileSystemError(FilePath(impl_->destination), error));
-  for (auto candidate = destination; !candidate.empty();) {
-    if (std::filesystem::equivalent(source_path, candidate, error)) {
-      return ArchiveResult<void>::Failure(
-          Error(ArchiveErrorCode::InvalidArgument, "Source contains the output archive"));
+  if (impl_->destination) {
+    std::error_code error;
+    const auto destination = std::filesystem::canonical(FilePath(*impl_->destination), error);
+    if (error)
+      return ArchiveResult<void>::Failure(FileSystemError(FilePath(*impl_->destination), error));
+    for (auto candidate = destination; !candidate.empty();) {
+      if (std::filesystem::equivalent(source_path, candidate, error)) {
+        return ArchiveResult<void>::Failure(
+            Error(ArchiveErrorCode::InvalidArgument, "Source contains the output archive"));
+      }
+      const auto next = candidate.parent_path();
+      if (next == candidate)
+        break;
+      candidate = next;
     }
-    const auto next = candidate.parent_path();
-    if (next == candidate)
-      break;
-    candidate = next;
   }
 
   Bytes buffer(ChunkSize);
@@ -400,7 +434,7 @@ ArchiveResult<void> ArchiveWriter::Finish() {
       if (archive_write_close(impl_->handle.get()) != ARCHIVE_OK) {
     return ArchiveResult<void>::Failure(impl_->Failure());
   }
-  auto closed = impl_->output->Close();
+  auto closed = impl_->stream_output ? impl_->stream_output->Close() : impl_->random_output->Close();
   if (!closed.Succeeded()) {
     impl_->state = Impl::State::Failed;
     return ArchiveResult<void>::Failure(IoFailure(std::move(closed).Error()));

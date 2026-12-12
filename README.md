@@ -167,12 +167,18 @@ Check `Succeeded()` before accessing `Value()` or `Error()` on an `ArchiveResult
 
 ## Read and write entries
 
-Open a local `File` with `ArchiveReader::Open()` to detect the archive format. Use
-`ListEntries()` to obtain the paths accepted by `ReadEntry()` and `ExtractEntry()`.
-`ReadEntry(path)` returns the decompressed contents as `Bytes`, within the same
-output limit as extraction. Paths match case-sensitively. Both operations report
-`DuplicateEntryPath` when multiple entries match, before reading or writing the
-selected entry. Compressed TAR may require a full scan followed by a second pass.
+Open a local `File`, a readable `RandomAccessStream`, a zero-copy `BufferReference`,
+or owned `Bytes` with `ArchiveReader::Open()` to detect the archive format. ZIP
+archives index their Central Directory at open time so entry lookup, indexed access,
+and streaming decompression run in O(1) for Stored and Deflate entries. Use
+`ListEntries()` to obtain archive entries in archive order. `ReadEntry(path)` and
+`OpenEntryStream(path)` match paths case-sensitively and report `DuplicateEntryPath`
+when multiple entries match. `ReadEntryAt(index)` and `OpenEntryStreamAt(index)`
+read or stream an ordinary file directly by its 0-based `ListEntries()` index,
+allowing callers (such as OOXML/OPC readers) to implement custom path normalization
+and duplicate resolution without filesystem path restrictions. Opened `InputStream`
+handles retain the underlying source and may be read interleaved or after the reader
+is destroyed. Compressed TAR may require a full scan followed by a second pass.
 
 Use `ExtractEntries(paths, destination_directory)` to extract a selection in one
 traversal, preserving relative paths and creating parent directories as needed.
@@ -192,10 +198,13 @@ const std::string_view paths[] = {"assets/", "config/settings.json"};
 auto result = reader.ExtractEntries(paths, File("output"));
 ```
 
-Use `ArchiveWriter::Create(destination, format)` to choose the entries in the archive.
-Add in-memory content with `AddEntry("config/settings.json", bytes)`, local files and
-directory trees with `AddPath()`, or an explicit directory with `AddDirectory()`.
-Check `Finish()` to ensure the archive trailer and output have been finalized.
+Use `ArchiveWriter::Create(destination, format)` with a local `File` or a sequential
+`OutputStream` (including in-memory writers created with `OutputStream::FromWriter()`)
+to choose the entries in the archive. Add in-memory content with
+`AddEntry("config/settings.json", bytes)`, local files and directory trees with
+`AddPath()`, or an explicit directory with `AddDirectory()`. Check `Finish()` to
+ensure the archive trailer and output have been finalized. Sequential `OutputStream`
+creation supports all writable formats except CAB, which requires a random-access file.
 
 CAB creation uses a portable MSZIP writer over HuxerUI random-access streams and
 zlib. It supports up to 65,535 files, 255-byte UTF-8 entry paths, and 65,535 data

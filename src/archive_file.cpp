@@ -9,28 +9,6 @@
 namespace huxerui::archive::detail {
 namespace {
 
-bool IsUtf8(std::string_view text) {
-  std::uint32_t value = 0;
-  std::uint32_t minimum = 0;
-  unsigned remaining = 0;
-  for (unsigned char byte : text) {
-    if (remaining) {
-      if ((byte & 0xc0) != 0x80)
-        return false;
-      value = (value << 6) | (byte & 0x3f);
-      if (--remaining == 0 && (value < minimum || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)))
-        return false;
-    } else if (byte >= 0x80) {
-      if (byte < 0xc2 || byte > 0xf4)
-        return false;
-      remaining = byte < 0xe0 ? 1 : byte < 0xf0 ? 2 : 3;
-      value = byte & (0x7f >> (remaining + 1));
-      minimum = remaining == 1 ? 0x80 : remaining == 2 ? 0x800 : 0x10000;
-    }
-  }
-  return remaining == 0;
-}
-
 bool IsPortableSegment(std::string_view part) {
   if (part == ".." || part.back() == '.' || part.back() == ' ' ||
       part.find_first_of("<>:\"|?*") != std::string_view::npos ||
@@ -52,6 +30,28 @@ bool IsPortableSegment(std::string_view part) {
 }
 
 } // namespace
+
+bool IsUtf8(std::string_view text) {
+  std::uint32_t value = 0;
+  std::uint32_t minimum = 0;
+  unsigned remaining = 0;
+  for (unsigned char byte : text) {
+    if (remaining) {
+      if ((byte & 0xc0) != 0x80)
+        return false;
+      value = (value << 6) | (byte & 0x3f);
+      if (--remaining == 0 && (value < minimum || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)))
+        return false;
+    } else if (byte >= 0x80) {
+      if (byte < 0xc2 || byte > 0xf4)
+        return false;
+      remaining = byte < 0xe0 ? 1 : byte < 0xf0 ? 2 : 3;
+      value = byte & (0x7f >> (remaining + 1));
+      minimum = remaining == 1 ? 0x80 : remaining == 2 ? 0x800 : 0x10000;
+    }
+  }
+  return remaining == 0;
+}
 
 Utf8Locale::Utf8Locale() {
 #if defined(_WIN32)

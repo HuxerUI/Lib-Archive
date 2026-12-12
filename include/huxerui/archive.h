@@ -117,10 +117,13 @@ ArchiveCapabilities GetArchiveCapabilities(ArchiveFormat format) noexcept;
 /// @return True when the codec is enabled; false for unknown or disabled formats.
 bool IsCompressionFormatSupported(CompressionFormat format) noexcept;
 
-/// @brief A move-only reader over an open local archive. Serialize operations on each reader.
-/// Each operation traverses the archive again. ReadEntry() and ExtractEntry() first scan for duplicate paths,
-/// then traverse again to read the selected file's contents.
-/// On Web, copy a picked FileReference into an application temporary file before opening it.
+/// @brief A move-only reader over an open local archive, random-access stream, or memory buffer.
+/// Serialize operations on each reader.
+/// ZIP archives build a Central Directory index at open time so entry lookup, indexed access, and
+/// streaming decompression run in O(1) for Stored and Deflate entries. Other formats traverse the archive
+/// per operation. ReadEntry(), ExtractEntry(), and OpenEntryStream() enforce strict path validation and
+/// reject duplicate paths. ReadEntryAt() and OpenEntryStreamAt() access entries by their ListEntries()
+/// archive-order index without applying filesystem path restrictions.
 class ArchiveReader final {
 public:
   /// @brief Opens a local archive and identifies its format from its contents.
@@ -129,6 +132,22 @@ public:
   /// @param options Entry count and decompressed output limits for the reader.
   static ArchiveResult<ArchiveReader> Open(const File& source, ArchiveReadOptions options = {});
 
+  /// @brief Opens an archive from an open readable random-access stream (such as FileReference::OpenRandomAccess()).
+  /// The stream is owned by the reader and shared with any active entry streams opened from it.
+  /// @param source Readable random-access stream whose size is known and whose contents remain unchanged.
+  /// @param options Entry count and decompressed output limits for the reader.
+  static ArchiveResult<ArchiveReader> Open(RandomAccessStream source, ArchiveReadOptions options = {});
+
+  /// @brief Opens an archive directly from retained read-only memory without copying.
+  /// @param source Address-stable read-only memory buffer whose contents remain unchanged while in use.
+  /// @param options Entry count and decompressed output limits for the reader.
+  static ArchiveResult<ArchiveReader> Open(BufferReference source, ArchiveReadOptions options = {});
+
+  /// @brief Opens an archive from owned memory, transferring the bytes into the reader.
+  /// @param source Owned archive bytes.
+  /// @param options Entry count and decompressed output limits for the reader.
+  static ArchiveResult<ArchiveReader> Open(Bytes source, ArchiveReadOptions options = {});
+
   ArchiveReader(const ArchiveReader&) = delete;
   ArchiveReader& operator=(const ArchiveReader&) = delete;
   ArchiveReader(ArchiveReader&&) noexcept;
@@ -136,7 +155,7 @@ public:
   ~ArchiveReader();
 
   /// Lists metadata in archive order, including repeated or unsafe paths and special entry kinds.
-  /// Use ReadEntry() or extraction to read and validate selected file data.
+  /// Use ReadEntry(), ReadEntryAt(), OpenEntryStream(), OpenEntryStreamAt(), or extraction to read file data.
   ArchiveResult<std::vector<ArchiveEntry>> ListEntries();
 
   /// @brief Reads an ordinary file into owned memory using the same entry validation as ExtractEntry().
@@ -144,6 +163,30 @@ public:
   /// @param entry_path Exact, case-sensitive path returned by ListEntries(). The path must identify one entry.
   /// @return The complete decompressed contents or an error. An empty file returns empty Bytes.
   ArchiveResult<Bytes> ReadEntry(std::string_view entry_path);
+
+  /// @brief Reads an ordinary file by its 0-based index in ListEntries() into owned memory.
+  /// Does not reject duplicate paths or non-portable path characters, while still rejecting directories,
+  /// links, special files, encrypted entries, and output exceeding max_output_bytes.
+  /// @param entry_index 0-based archive-order index corresponding to ListEntries().
+  /// @return The complete decompressed contents or an error. An empty file returns empty Bytes.
+  ArchiveResult<Bytes> ReadEntryAt(std::size_t entry_index);
+
+  /// @brief Opens a synchronous stream that incrementally decompresses one ordinary file.
+  /// Applies the same strict path validation and duplicate rejection as ReadEntry().
+  /// The returned stream retains the underlying archive source and may outlive this reader.
+  /// During streaming reads, exceeding max_output_bytes reports IoErrorCode::TooLarge and
+  /// corrupt compressed data or checksum mismatches report IoErrorCode::Io.
+  /// @param entry_path Exact, case-sensitive path returned by ListEntries(). The path must identify one entry.
+  ArchiveResult<InputStream> OpenEntryStream(std::string_view entry_path);
+
+  /// @brief Opens a synchronous stream that incrementally decompresses an ordinary file by its 0-based index.
+  /// Does not reject duplicate paths or non-portable path characters, while still rejecting directories,
+  /// links, special files, and encrypted entries. Multiple streams may be read concurrently or interleaved.
+  /// The returned stream retains the underlying archive source and may outlive this reader.
+  /// During streaming reads, exceeding max_output_bytes reports IoErrorCode::TooLarge and
+  /// corrupt compressed data or checksum mismatches report IoErrorCode::Io.
+  /// @param entry_index 0-based archive-order index corresponding to ListEntries().
+  ArchiveResult<InputStream> OpenEntryStreamAt(std::size_t entry_index);
 
   /// @brief Extracts one ordinary file. A name collision in the archive is reported before opening the destination.
   /// An existing destination file is preserved and reported as IoErrorCode::AlreadyExists.
@@ -189,10 +232,17 @@ class ArchiveWriter final {
 public:
   /// @brief Exclusively creates a new archive. An existing destination is preserved.
   /// Disabled formats and formats without creation support return UnsupportedFormat before creating a file.
-  /// On Web, use an application temporary file for synchronous writes.
+  /// On Web, use an application temporary file or Create(OutputStream, format) for synchronous writes.
   /// @param destination Complete archive file path whose parent directory must exist.
   /// @param format Archive format to write.
   static ArchiveResult<ArchiveWriter> Create(const File& destination, ArchiveFormat format);
+
+  /// @brief Creates an archive writing sequentially to an open OutputStream (including in-memory writers).
+  /// Supported for all writable sequential formats; CAB requires random access and returns UnsupportedFormat.
+  /// Ownership of destination transfers to the writer, and Finish() closes it on success.
+  /// @param destination Open synchronous output stream.
+  /// @param format Archive format to write.
+  static ArchiveResult<ArchiveWriter> Create(OutputStream destination, ArchiveFormat format);
 
   ArchiveWriter(const ArchiveWriter&) = delete;
   ArchiveWriter& operator=(const ArchiveWriter&) = delete;

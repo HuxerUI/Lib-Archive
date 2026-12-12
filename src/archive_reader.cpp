@@ -1,4 +1,6 @@
 #include "archive_file.h"
+#include "archive_source.h"
+#include "zip_reader.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -13,23 +15,34 @@ namespace {
 using namespace detail;
 using ReadHandle = std::unique_ptr<struct archive, decltype(&archive_read_free)>;
 
-struct ReaderInput {
-  ReaderInput(RandomAccessStream source, la_int64_t length) : stream(std::move(source)), size(length) {}
+struct SessionInput {
+  explicit SessionInput(std::shared_ptr<SharedInputSource> input_source)
+      : source(std::move(input_source)), memory(source->MemoryView()),
+        size(static_cast<la_int64_t>(source->Size())) {}
 
-  RandomAccessStream stream;
-  la_int64_t size;
+  std::shared_ptr<SharedInputSource> source;
+  std::span<const std::byte> memory;
+  la_int64_t size = 0;
   la_int64_t position = 0;
-  Bytes buffer = Bytes(ChunkSize);
+  Bytes buffer;
   std::optional<IoError> error;
 };
 
 la_ssize_t ReadInput(struct archive*, void* data, const void** buffer) {
-  auto& input = *static_cast<ReaderInput*>(data);
+  auto& input = *static_cast<SessionInput*>(data);
   const auto available = input.size - input.position;
   if (available == 0)
     return 0;
+  if (!input.memory.empty()) {
+    const auto count = static_cast<std::size_t>(std::min<la_int64_t>(available, ChunkSize));
+    *buffer = input.memory.data() + static_cast<std::size_t>(input.position);
+    input.position += static_cast<la_int64_t>(count);
+    return static_cast<la_ssize_t>(count);
+  }
+  if (input.buffer.empty())
+    input.buffer.resize(ChunkSize);
   const auto size = static_cast<std::size_t>(std::min<la_int64_t>(available, input.buffer.size()));
-  auto result = input.stream.ReadAt(input.position, std::span(input.buffer).first(size));
+  auto result = input.source->ReadAt(static_cast<std::uint64_t>(input.position), std::span(input.buffer).first(size));
   if (!result.Succeeded()) {
     input.error = std::move(result).Error();
     return -1;
@@ -42,14 +55,14 @@ la_ssize_t ReadInput(struct archive*, void* data, const void** buffer) {
 la_int64_t SkipInput(struct archive*, void* data, la_int64_t count) {
   if (count <= 0)
     return 0;
-  auto& input = *static_cast<ReaderInput*>(data);
+  auto& input = *static_cast<SessionInput*>(data);
   const auto skipped = std::min(count, input.size - input.position);
   input.position += skipped;
   return skipped;
 }
 
 la_int64_t SeekInput(struct archive*, void* data, la_int64_t offset, int origin) {
-  auto& input = *static_cast<ReaderInput*>(data);
+  auto& input = *static_cast<SessionInput*>(data);
   la_int64_t base = 0;
   switch (origin) {
   case SEEK_SET:
@@ -114,7 +127,9 @@ bool SupportedArchive(struct archive* handle) {
 }
 
 struct ReaderSession {
-  ReaderInput& input;
+  explicit ReaderSession(std::shared_ptr<SharedInputSource> source) : input(std::move(source)) {}
+
+  SessionInput input;
   ReadHandle handle{archive_read_new(), archive_read_free};
 
   ArchiveError Failure(ArchiveErrorCode code = ArchiveErrorCode::InvalidData) const {
@@ -194,6 +209,76 @@ ArchiveResult<std::string_view> EntryPath(archive_entry* entry) {
   return ArchiveResult<std::string_view>::Success(path);
 }
 
+IoError MapArchiveErrorToIo(ArchiveError error) {
+  if (error.io_error)
+    return std::move(*error.io_error);
+  if (error.code == ArchiveErrorCode::LimitExceeded)
+    return {IoErrorCode::TooLarge, std::move(error.message)};
+  return {IoErrorCode::Io, std::move(error.message)};
+}
+
+struct LibarchiveEntryStream {
+  LibarchiveEntryStream(std::shared_ptr<SharedInputSource> source, std::uint64_t max_output_bytes)
+      : session(std::move(source)), remaining(max_output_bytes) {}
+
+  ReaderSession session;
+  std::uint64_t remaining = 0;
+  bool eof = false;
+
+  ArchiveResult<void> PositionTo(std::size_t entry_index, std::uint64_t max_entries) {
+    const Utf8Locale locale;
+    auto opened = session.Open();
+    if (!opened.Succeeded())
+      return opened;
+    for (std::uint64_t count = 0;; ++count) {
+      auto next = session.Next();
+      if (!next.Succeeded())
+        return ArchiveResult<void>::Failure(std::move(next).Error());
+      auto* entry = next.Value();
+      if (!entry)
+        return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::EntryNotFound, "Archive entry was not found"));
+      if (count == max_entries) {
+        return ArchiveResult<void>::Failure(
+            Error(ArchiveErrorCode::LimitExceeded, "Archive entry count limit exceeded"));
+      }
+      auto path = EntryPath(entry);
+      if (!path.Succeeded())
+        return ArchiveResult<void>::Failure(std::move(path).Error());
+      if (count == entry_index) {
+        if (GetEntryKind(entry) != EntryKind::File) {
+          return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::UnsafeEntry, "Entry is not an ordinary file"));
+        }
+        return ArchiveResult<void>::Success();
+      }
+    }
+  }
+
+  IoResult<std::size_t> Read(std::span<std::byte> buffer) {
+    if (eof)
+      return IoResult<std::size_t>::Success(0);
+    if (remaining == 0) {
+      std::byte probe{};
+      const auto count = archive_read_data(session.handle.get(), &probe, 1);
+      if (count < 0)
+        return IoResult<std::size_t>::Failure(MapArchiveErrorToIo(session.Failure()));
+      if (count > 0)
+        return IoResult<std::size_t>::Failure({IoErrorCode::TooLarge, "Archive output limit exceeded"});
+      eof = true;
+      return IoResult<std::size_t>::Success(0);
+    }
+    const auto want = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), remaining));
+    const auto count = archive_read_data(session.handle.get(), buffer.data(), want);
+    if (count < 0)
+      return IoResult<std::size_t>::Failure(MapArchiveErrorToIo(session.Failure()));
+    if (count == 0) {
+      eof = true;
+      return IoResult<std::size_t>::Success(0);
+    }
+    remaining -= static_cast<std::uint64_t>(count);
+    return IoResult<std::size_t>::Success(static_cast<std::size_t>(count));
+  }
+};
+
 template <class Sink> ArchiveResult<void> CopyEntryData(ReaderSession& session, std::uint64_t& remaining, Sink&& sink) {
   Bytes buffer(ChunkSize);
   std::uint64_t offset = 0;
@@ -247,7 +332,7 @@ ArchiveResult<void> WriteExtractedFile(ReaderSession& session, const File& desti
 }
 
 ArchiveResult<void> ExtractCurrentEntry(ReaderSession& session, archive_entry* entry, std::string_view path,
-                                       const std::filesystem::path& root, std::uint64_t& remaining) {
+                                        const std::filesystem::path& root, std::uint64_t& remaining) {
   const auto kind = GetEntryKind(entry);
   const auto safe = SafeEntryPath(path);
   if (!safe || kind == EntryKind::Other || (safe->empty() && kind != EntryKind::Directory)) {
@@ -269,15 +354,18 @@ ArchiveResult<void> ExtractCurrentEntry(ReaderSession& session, archive_entry* e
 } // namespace
 
 struct ArchiveReader::Impl {
-  Impl(RandomAccessStream stream, la_int64_t size, ArchiveReadOptions read_options)
-      : input(std::move(stream), size), options(read_options) {}
+  Impl(std::shared_ptr<SharedInputSource> input_source, ArchiveReadOptions read_options)
+      : source(std::move(input_source)), options(read_options) {}
 
-  ReaderInput input;
+  std::shared_ptr<SharedInputSource> source;
   ArchiveReadOptions options;
+#if HUXERUI_ARCHIVE_ENABLE_ZIP
+  std::unique_ptr<ZipIndexReader> zip;
+#endif
 
   template <class Operation> ArchiveResult<void> Visit(Operation&& operation) {
     const Utf8Locale locale;
-    ReaderSession session{input};
+    ReaderSession session(source);
     auto opened = session.Open();
     if (!opened.Succeeded())
       return opened;
@@ -307,28 +395,39 @@ struct ArchiveReader::Impl {
     }
   }
 
-  template <class Operation> ArchiveResult<void> WithEntry(std::string_view entry_path, Operation&& operation) {
+  ArchiveResult<std::size_t> ResolveStrictPathIndex(std::string_view entry_path) {
     if (entry_path.empty() || entry_path.find('\0') != std::string_view::npos) {
-      return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::InvalidArgument, "Invalid archive entry path"));
+      return ArchiveResult<std::size_t>::Failure(Error(ArchiveErrorCode::InvalidArgument, "Invalid archive entry path"));
     }
-    std::optional<EntryKind> match;
+    std::optional<std::pair<std::size_t, EntryKind>> match;
+    std::size_t current_index = 0;
     auto scan = Visit([&](ReaderSession&, archive_entry* entry, std::string_view path) -> ArchiveResult<bool> {
+      const std::size_t index = current_index++;
       if (path == entry_path) {
-        if (match)
+        if (match) {
           return ArchiveResult<bool>::Failure(
               Error(ArchiveErrorCode::DuplicateEntryPath, "Archive contains multiple entries at this path"));
-        match = GetEntryKind(entry);
+        }
+        match = {index, GetEntryKind(entry)};
       }
       return ArchiveResult<bool>::Success(false);
     });
     if (!scan.Succeeded())
-      return scan;
+      return ArchiveResult<std::size_t>::Failure(std::move(scan).Error());
     if (!match)
-      return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::EntryNotFound, "Archive entry was not found"));
+      return ArchiveResult<std::size_t>::Failure(Error(ArchiveErrorCode::EntryNotFound, "Archive entry was not found"));
     const auto safe = SafeEntryPath(entry_path);
-    if (*match != EntryKind::File || !safe || safe->empty()) {
-      return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::UnsafeEntry, "Entry is not a safe ordinary file"));
+    if (match->second != EntryKind::File || !safe || safe->empty()) {
+      return ArchiveResult<std::size_t>::Failure(
+          Error(ArchiveErrorCode::UnsafeEntry, "Entry is not a safe ordinary file"));
     }
+    return ArchiveResult<std::size_t>::Success(match->first);
+  }
+
+  template <class Operation> ArchiveResult<void> WithEntry(std::string_view entry_path, Operation&& operation) {
+    auto resolved = ResolveStrictPathIndex(entry_path);
+    if (!resolved.Succeeded())
+      return ArchiveResult<void>::Failure(std::move(resolved).Error());
 
     auto remaining = options.max_output_bytes;
     bool found = false;
@@ -348,29 +447,74 @@ struct ArchiveReader::Impl {
       return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::EntryNotFound, "Archive entry was not found"));
     return result;
   }
+
+  ArchiveResult<InputStream> OpenLibarchiveStreamAt(std::size_t entry_index) {
+    auto state = std::make_shared<LibarchiveEntryStream>(source, options.max_output_bytes);
+    auto positioned = state->PositionTo(entry_index, options.max_entries);
+    if (!positioned.Succeeded())
+      return ArchiveResult<InputStream>::Failure(std::move(positioned).Error());
+    return ArchiveResult<InputStream>::Success(InputStream::FromReader(
+        [state = std::move(state)](std::span<std::byte> buffer) mutable -> IoResult<std::size_t> {
+          return state->Read(buffer);
+        }));
+  }
+
+  static ArchiveResult<ArchiveReader> OpenFromSource(std::shared_ptr<SharedInputSource> input_source,
+                                                     ArchiveReadOptions options) {
+    if (input_source->Size() > static_cast<std::uint64_t>(std::numeric_limits<la_int64_t>::max())) {
+      return ArchiveResult<ArchiveReader>::Failure(
+          Error(ArchiveErrorCode::LimitExceeded, "Archive input size is unavailable or out of range"));
+    }
+    auto impl = std::make_unique<Impl>(std::move(input_source), options);
+#if HUXERUI_ARCHIVE_ENABLE_ZIP
+    auto indexed = ZipIndexReader::TryOpen(impl->source, options);
+    if (!indexed.Succeeded())
+      return ArchiveResult<ArchiveReader>::Failure(std::move(indexed).Error());
+    if (indexed.Value()) {
+      impl->zip = std::move(indexed).Value();
+      return ArchiveResult<ArchiveReader>::Success(ArchiveReader(std::move(impl)));
+    }
+#endif
+    const Utf8Locale locale;
+    ReaderSession session(impl->source);
+    auto ready = session.Open();
+    if (!ready.Succeeded())
+      return ArchiveResult<ArchiveReader>::Failure(std::move(ready).Error());
+    auto first = session.Next();
+    if (!first.Succeeded())
+      return ArchiveResult<ArchiveReader>::Failure(std::move(first).Error());
+    return ArchiveResult<ArchiveReader>::Success(ArchiveReader(std::move(impl)));
+  }
 };
 
 ArchiveResult<ArchiveReader> ArchiveReader::Open(const File& source, ArchiveReadOptions options) {
   auto opened = source.OpenRandomAccess();
   if (!opened.Succeeded())
     return ArchiveResult<ArchiveReader>::Failure(IoFailure(std::move(opened).Error()));
-  auto size = opened.Value().Size();
+  return Open(std::move(opened).Value(), options);
+}
+
+ArchiveResult<ArchiveReader> ArchiveReader::Open(RandomAccessStream source, ArchiveReadOptions options) {
+  auto size = source.Size();
   if (!size.Succeeded())
     return ArchiveResult<ArchiveReader>::Failure(IoFailure(std::move(size).Error()));
   if (!size.Value() || *size.Value() > static_cast<std::uint64_t>(std::numeric_limits<la_int64_t>::max())) {
     return ArchiveResult<ArchiveReader>::Failure(
         Error(ArchiveErrorCode::LimitExceeded, "Archive input size is unavailable or out of range"));
   }
-  auto impl = std::make_unique<Impl>(std::move(opened).Value(), static_cast<la_int64_t>(*size.Value()), options);
-  const Utf8Locale locale;
-  ReaderSession session{impl->input};
-  auto ready = session.Open();
-  if (!ready.Succeeded())
-    return ArchiveResult<ArchiveReader>::Failure(std::move(ready).Error());
-  auto first = session.Next();
-  if (!first.Succeeded())
-    return ArchiveResult<ArchiveReader>::Failure(std::move(first).Error());
-  return ArchiveResult<ArchiveReader>::Success(ArchiveReader(std::move(impl)));
+  auto shared = std::make_shared<SharedInputSource>(std::move(source), *size.Value());
+  return Impl::OpenFromSource(std::move(shared), options);
+}
+
+ArchiveResult<ArchiveReader> ArchiveReader::Open(BufferReference source, ArchiveReadOptions options) {
+  auto shared = std::make_shared<SharedInputSource>(std::move(source));
+  return Impl::OpenFromSource(std::move(shared), options);
+}
+
+ArchiveResult<ArchiveReader> ArchiveReader::Open(Bytes source, ArchiveReadOptions options) {
+  auto owned = std::make_shared<Bytes>(std::move(source));
+  BufferReference reference(*owned, owned);
+  return Open(std::move(reference), options);
 }
 
 ArchiveReader::ArchiveReader(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -382,6 +526,10 @@ ArchiveResult<std::vector<ArchiveEntry>> ArchiveReader::ListEntries() {
   if (!impl_)
     return ArchiveResult<std::vector<ArchiveEntry>>::Failure(
         Error(ArchiveErrorCode::InvalidState, "Archive reader has been moved"));
+#if HUXERUI_ARCHIVE_ENABLE_ZIP
+  if (impl_->zip)
+    return impl_->zip->ListEntries();
+#endif
   std::vector<ArchiveEntry> entries;
   auto result = impl_->Visit([&](ReaderSession&, archive_entry* entry, std::string_view path) {
     std::optional<std::uint64_t> size;
@@ -398,6 +546,10 @@ ArchiveResult<std::vector<ArchiveEntry>> ArchiveReader::ListEntries() {
 ArchiveResult<Bytes> ArchiveReader::ReadEntry(std::string_view entry_path) {
   if (!impl_)
     return ArchiveResult<Bytes>::Failure(Error(ArchiveErrorCode::InvalidState, "Archive reader has been moved"));
+#if HUXERUI_ARCHIVE_ENABLE_ZIP
+  if (impl_->zip)
+    return impl_->zip->ReadEntry(entry_path);
+#endif
   Bytes bytes;
   auto result = impl_->WithEntry(entry_path, [&](ReaderSession& session, std::uint64_t& remaining) {
     return CopyEntryData(session, remaining, [&](std::uint64_t, std::span<const std::byte> chunk) {
@@ -412,9 +564,70 @@ ArchiveResult<Bytes> ArchiveReader::ReadEntry(std::string_view entry_path) {
   return ArchiveResult<Bytes>::Success(std::move(bytes));
 }
 
+ArchiveResult<Bytes> ArchiveReader::ReadEntryAt(std::size_t entry_index) {
+  if (!impl_)
+    return ArchiveResult<Bytes>::Failure(Error(ArchiveErrorCode::InvalidState, "Archive reader has been moved"));
+#if HUXERUI_ARCHIVE_ENABLE_ZIP
+  if (impl_->zip)
+    return impl_->zip->ReadEntryAt(entry_index);
+#endif
+  Bytes bytes;
+  auto remaining = impl_->options.max_output_bytes;
+  std::size_t current_index = 0;
+  bool found = false;
+  auto result = impl_->Visit([&](ReaderSession& session, archive_entry* entry, std::string_view) -> ArchiveResult<bool> {
+    if (current_index++ != entry_index)
+      return ArchiveResult<bool>::Success(false);
+    if (GetEntryKind(entry) != EntryKind::File)
+      return ArchiveResult<bool>::Failure(Error(ArchiveErrorCode::UnsafeEntry, "Entry is not an ordinary file"));
+    auto copied = CopyEntryData(session, remaining, [&](std::uint64_t, std::span<const std::byte> chunk) {
+      if (chunk.size() > bytes.max_size() - bytes.size())
+        return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::LimitExceeded, "Entry cannot fit in memory"));
+      bytes.insert(bytes.end(), chunk.begin(), chunk.end());
+      return ArchiveResult<void>::Success();
+    });
+    if (!copied.Succeeded())
+      return ArchiveResult<bool>::Failure(std::move(copied).Error());
+    found = true;
+    return ArchiveResult<bool>::Success(true);
+  });
+  if (!result.Succeeded())
+    return ArchiveResult<Bytes>::Failure(std::move(result).Error());
+  if (!found)
+    return ArchiveResult<Bytes>::Failure(Error(ArchiveErrorCode::EntryNotFound, "Archive entry was not found"));
+  return ArchiveResult<Bytes>::Success(std::move(bytes));
+}
+
+ArchiveResult<InputStream> ArchiveReader::OpenEntryStream(std::string_view entry_path) {
+  if (!impl_)
+    return ArchiveResult<InputStream>::Failure(Error(ArchiveErrorCode::InvalidState, "Archive reader has been moved"));
+#if HUXERUI_ARCHIVE_ENABLE_ZIP
+  if (impl_->zip)
+    return impl_->zip->OpenEntryStream(entry_path);
+#endif
+  auto resolved = impl_->ResolveStrictPathIndex(entry_path);
+  if (!resolved.Succeeded())
+    return ArchiveResult<InputStream>::Failure(std::move(resolved).Error());
+  return impl_->OpenLibarchiveStreamAt(resolved.Value());
+}
+
+ArchiveResult<InputStream> ArchiveReader::OpenEntryStreamAt(std::size_t entry_index) {
+  if (!impl_)
+    return ArchiveResult<InputStream>::Failure(Error(ArchiveErrorCode::InvalidState, "Archive reader has been moved"));
+#if HUXERUI_ARCHIVE_ENABLE_ZIP
+  if (impl_->zip)
+    return impl_->zip->OpenEntryStreamAt(entry_index);
+#endif
+  return impl_->OpenLibarchiveStreamAt(entry_index);
+}
+
 ArchiveResult<void> ArchiveReader::ExtractEntry(std::string_view entry_path, const File& destination) {
   if (!impl_)
     return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::InvalidState, "Archive reader has been moved"));
+#if HUXERUI_ARCHIVE_ENABLE_ZIP
+  if (impl_->zip)
+    return impl_->zip->ExtractEntry(entry_path, destination);
+#endif
   return impl_->WithEntry(entry_path, [&](ReaderSession& session, std::uint64_t& remaining) {
     const auto output_path = FilePath(destination);
     auto parent = ResolveDirectory(output_path.parent_path());
@@ -426,9 +639,13 @@ ArchiveResult<void> ArchiveReader::ExtractEntry(std::string_view entry_path, con
 }
 
 ArchiveResult<void> ArchiveReader::ExtractEntries(std::span<const std::string_view> entry_paths,
-                                                const File& destination_directory) {
+                                                  const File& destination_directory) {
   if (!impl_)
     return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::InvalidState, "Archive reader has been moved"));
+#if HUXERUI_ARCHIVE_ENABLE_ZIP
+  if (impl_->zip)
+    return impl_->zip->ExtractEntries(entry_paths, destination_directory);
+#endif
   std::map<std::string, bool, std::less<>> requested;
   for (const auto path : entry_paths) {
     if (path.empty() || path.find('\0') != std::string_view::npos)
@@ -489,6 +706,10 @@ ArchiveResult<void> ArchiveReader::ExtractEntries(std::span<const std::string_vi
 ArchiveResult<void> ArchiveReader::ExtractAll(const File& destination_directory) {
   if (!impl_)
     return ArchiveResult<void>::Failure(Error(ArchiveErrorCode::InvalidState, "Archive reader has been moved"));
+#if HUXERUI_ARCHIVE_ENABLE_ZIP
+  if (impl_->zip)
+    return impl_->zip->ExtractAll(destination_directory);
+#endif
   auto directory = ResolveDirectory(FilePath(destination_directory));
   if (!directory.Succeeded())
     return ArchiveResult<void>::Failure(std::move(directory).Error());
