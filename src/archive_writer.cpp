@@ -208,7 +208,7 @@ struct ArchiveWriter::Impl {
       auto children = source.ListChildren();
       if (!children.Succeeded())
         return ArchiveResult<void>::Failure(IoFailure(std::move(children).Error()));
-      if (format == ArchiveFormat::Cab && children.Value().empty())
+      if (format == ArchiveFormat::Cab && children->empty())
         return ArchiveResult<void>::Failure(
             Error(ArchiveErrorCode::UnsupportedFormat, "CAB cannot store empty directories"));
       auto added = Begin(path, EntryKind::Directory, 0, true);
@@ -250,7 +250,7 @@ struct ArchiveWriter::Impl {
     auto input = source.OpenRandomAccess();
     if (!input.Succeeded())
       return ArchiveResult<void>::Failure(IoFailure(std::move(input).Error()));
-    auto size = input.Value().Size();
+    auto size = input->Size();
     if (!size.Succeeded())
       return ArchiveResult<void>::Failure(IoFailure(std::move(size).Error()));
     if (!size.Value()) {
@@ -262,7 +262,7 @@ struct ArchiveWriter::Impl {
       return added;
     std::uint64_t position = 0;
     while (position < *size.Value()) {
-      auto result = input.Value().ReadAt(
+      auto result = input->ReadAt(
           position,
           buffer.first(static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), *size.Value() - position))));
       if (!result.Succeeded())

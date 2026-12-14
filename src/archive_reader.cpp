@@ -727,7 +727,7 @@ ArchiveResult<void> ExtractArchive(const File& source, const File& destination_d
   auto reader = ArchiveReader::Open(source, options);
   if (!reader.Succeeded())
     return ArchiveResult<void>::Failure(std::move(reader).Error());
-  return reader.Value().ExtractAll(destination_directory);
+  return reader->ExtractAll(destination_directory);
 }
 
 } // namespace huxerui::archive

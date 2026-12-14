@@ -107,7 +107,7 @@ ArchiveResult<void> CreateSample(const File& destination) {
               state = {.status = opened.Error().message};
               co_return;
             }
-            auto entries = opened.Value().ListEntries();
+            auto entries = opened->ListEntries();
             if (!entries.Succeeded()) {
               state = {.status = entries.Error().message};
               co_return;
@@ -143,7 +143,7 @@ ArchiveResult<void> CreateSample(const File& destination) {
                 (void)extracted.Delete();
                 auto opened = ArchiveReader::Open(staged);
                 auto result = opened.Succeeded()
-                    ? opened.Value().ExtractEntry(entry.path, extracted)
+                    ? opened->ExtractEntry(entry.path, extracted)
                     : ArchiveResult<void>::Failure(std::move(opened).Error());
                 if (!result.Succeeded()) {
                   state.Update([&](PreviewState& value) { value.status = result.Error().message; });
