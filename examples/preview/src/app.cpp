@@ -125,10 +125,10 @@ ArchiveResult<void> CreateSample(const File& destination) {
           state.Update([](PreviewState& value) { value.busy = true; });
           auto saved = picker->SaveFileAsync(sample, {.suggested_name = "example.zip"});
           tasks.Launch([state, saved = std::move(saved)]() mutable -> Task<void> {
-            const bool exported = co_await std::move(saved);
+            const auto exported = co_await std::move(saved);
             state.Update([&](PreviewState& value) {
               value.busy = false;
-              value.status = exported ? "Sample ZIP saved." : "Sample ZIP was not saved.";
+              value.status = exported.saved ? "Sample ZIP saved." : "Sample ZIP was not saved.";
             });
           });
         }),
@@ -153,10 +153,10 @@ ArchiveResult<void> CreateSample(const File& destination) {
                 state.Update([](PreviewState& value) { value.busy = true; });
                 auto saved = picker->SaveFileAsync(extracted, {.suggested_name = name});
                 tasks.Launch([state, saved = std::move(saved)]() mutable -> Task<void> {
-                  const bool exported = co_await std::move(saved);
+                  const auto exported = co_await std::move(saved);
                   state.Update([&](PreviewState& value) {
                     value.busy = false;
-                    value.status = exported ? "Entry saved." : "Entry was not saved.";
+                    value.status = exported.saved ? "Entry saved." : "Entry was not saved.";
                   });
                 });
               }),
