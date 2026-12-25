@@ -18,7 +18,7 @@ namespace = "huxerui::archive"
 cpp_modules_gen = false
 
 [dependencies]
-huxerui.huxerui = "0.9.0"
+huxerui.huxerui = "0.9.5"
 
 [build-dependencies.mcpp]
 plugins = { version = "0.26.1", features = ["deps-cmake"], host-module = true }
