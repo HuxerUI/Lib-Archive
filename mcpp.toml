@@ -5,6 +5,7 @@ version     = "0.1.1"
 standard    = "c++23"
 description = "HuxerUI archive and stream compression library with configurable formats"
 repo        = "https://github.com/HuxerUI/Lib-Archive"
+license     = "MIT"
 
 [package.metadata.huxerui]
 library   = "HuxerUI::Archive"
@@ -18,7 +19,7 @@ namespace = "huxerui::archive"
 cpp_modules_gen = false
 
 [dependencies]
-huxerui.huxerui = "0.9.5"
+huxerui.huxerui = "0.9.6"
 
 [build-dependencies.mcpp]
 plugins = { version = "0.26.1", features = ["deps-cmake"], host-module = true }

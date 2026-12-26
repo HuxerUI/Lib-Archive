@@ -31,8 +31,5 @@ int main() {
     mcpp::cxxflag("-DLIBARCHIVE_STATIC");
     if (!mcpp::deps::cmake::use(dependencies))
         return 1;
-    return huxerui::rules::configure({
-        .resources = "resources",
-        .resource_namespace = "huxerui_archive",
-    }) ? 0 : 1;
+    return huxerui::rules::configure() ? 0 : 1;
 }
